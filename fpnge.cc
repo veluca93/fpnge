@@ -565,10 +565,11 @@ class Crc32 {
 
   // this is based off Fast CRC32 slice-by-8:
   // https://create.stephan-brumme.com/crc32/
-  static inline uint32_t crc_process_iter(uint32_t crc,
-                                          const uint32_t *current) {
-    uint32_t one = *current++ ^ crc;
-    uint32_t two = *current;
+  static inline uint32_t crc_process_iter(uint32_t crc, const void *current) {
+    uint32_t one, two;
+    memcpy(&one, current, sizeof(one));
+    memcpy(&two, static_cast<const char *>(current) + sizeof(one), sizeof(two));
+    one ^= crc;
     return kCrcSlice8LUT[(two >> 24) & 0xFF] ^
            kCrcSlice8LUT[0x100 + ((two >> 16) & 0xFF)] ^
            kCrcSlice8LUT[0x200 + ((two >> 8) & 0xFF)] ^
@@ -584,7 +585,7 @@ public:
   size_t update(const unsigned char *__restrict data, size_t len) {
     auto amount = len & ~7;
     for (size_t i = 0; i < amount; i += 8) {
-      state = crc_process_iter(state, (uint32_t *)(data + i));
+      state = crc_process_iter(state, data + i);
     }
     return amount;
   }
