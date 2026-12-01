@@ -19,3 +19,20 @@ jobs:
       - run: cd $GITHUB_WORKSPACE
       - run: ./test.sh
 
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+      - name: Build and smoke-test fuzzer
+        run: |
+          mkdir -p build
+          wget -O build/lodepng.cpp https://raw.githubusercontent.com/lvandeve/lodepng/8c6a9e30576f07bf470ad6f09458a2dcd7a6a84a/lodepng.cpp
+          wget -O build/lodepng.h https://raw.githubusercontent.com/lvandeve/lodepng/8c6a9e30576f07bf470ad6f09458a2dcd7a6a84a/lodepng.h
+          clang++ -O2 -fsanitize=address -c build/lodepng.cpp -o build/lodepng_fuzz.o
+          clang++ -O2 -g -march=native -Wall -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
+            -Ibuild build/lodepng_fuzz.o fpnge.cc fpnge_fuzzer.cc -o build/fpnge_fuzzer
+          ./build/fpnge_fuzzer -max_total_time=10
+          clang++ -O2 -g -msse4.1 -mno-pclmul -Wall -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
+            -Ibuild build/lodepng_fuzz.o fpnge.cc fpnge_fuzzer.cc -o build/fpnge_fuzzer_nopclmul
+          ./build/fpnge_fuzzer_nopclmul -max_total_time=10
+
