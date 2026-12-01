@@ -374,8 +374,10 @@ struct BitWriter {
   }
 
   void WriteBytes(const char *data, size_t count) {
-    memcpy(this->data + bytes_written, data, count);
-    bytes_written += count;
+    if (count > 0) {
+      memcpy(this->data + bytes_written, data, count);
+      bytes_written += count;
+    }
   }
 
   unsigned char *data;
