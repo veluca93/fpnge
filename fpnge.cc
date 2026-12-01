@@ -627,25 +627,26 @@ template <size_t predictor>
 static FORCE_INLINE MIVEC PredictVec(const unsigned char *current_buf,
                                      const unsigned char *top_buf,
                                      const unsigned char *left_buf,
-                                     const unsigned char *topleft_buf) {
-  auto data = MMSI(load)((MIVEC *)(current_buf));
+                                     const unsigned char *topleft_buf,
+                                     size_t offset) {
+  auto data = MMSI(load)((MIVEC *)(current_buf + offset));
   if (predictor == 0) {
     return data;
   } else if (predictor == 1) {
-    auto pred = MMSI(loadu)((MIVEC *)(left_buf));
+    auto pred = MMSI(loadu)((MIVEC *)(left_buf + offset));
     return MM(sub_epi8)(data, pred);
   } else if (predictor == 2) {
-    auto pred = MMSI(load)((MIVEC *)(top_buf));
+    auto pred = MMSI(load)((MIVEC *)(top_buf + offset));
     return MM(sub_epi8)(data, pred);
   } else if (predictor == 3) {
-    auto left = MMSI(loadu)((MIVEC *)(left_buf));
-    auto top = MMSI(load)((MIVEC *)(top_buf));
+    auto left = MMSI(loadu)((MIVEC *)(left_buf + offset));
+    auto top = MMSI(load)((MIVEC *)(top_buf + offset));
     auto pred = MM(sub_epi8)(MM(add_epi8)(top, left), MM(avg_epu8)(top, left));
     return MM(sub_epi8)(data, pred);
   } else {
-    auto left = MMSI(loadu)((MIVEC *)(left_buf));
-    auto top = MMSI(load)((MIVEC *)(top_buf));
-    auto c = MMSI(loadu)((MIVEC *)(topleft_buf));
+    auto left = MMSI(loadu)((MIVEC *)(left_buf + offset));
+    auto top = MMSI(load)((MIVEC *)(top_buf + offset));
+    auto c = MMSI(loadu)((MIVEC *)(topleft_buf + offset));
 
     auto a = MM(min_epu8)(left, top);
     auto b = MM(max_epu8)(left, top);
@@ -683,8 +684,8 @@ ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
   size_t run = 0;
   size_t i = 0;
   for (; i + SIMD_WIDTH <= bytes_per_line; i += SIMD_WIDTH) {
-    auto pdata = PredictVec<predictor>(current_row_buf + i, top_buf + i,
-                                       left_buf + i, topleft_buf + i);
+    auto pdata = PredictVec<predictor>(current_row_buf, top_buf, left_buf,
+                                       topleft_buf, i);
     unsigned pdatais0 =
         MM(movemask_epi8)(MM(cmpeq_epi8)(pdata, MMSI(setzero)()));
     if (pdatais0 == SIMD_MASK) {
@@ -701,8 +702,8 @@ ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
   size_t bytes_remaining =
       bytes_per_line ^ i; // equivalent to `bytes_per_line - i`
   if (bytes_remaining) {
-    auto pdata = PredictVec<predictor>(current_row_buf + i, top_buf + i,
-                                       left_buf + i, topleft_buf + i);
+    auto pdata = PredictVec<predictor>(current_row_buf, top_buf, left_buf,
+                                       topleft_buf, i);
     unsigned pdatais0 =
         MM(movemask_epi8)(MM(cmpeq_epi8)(pdata, MMSI(setzero)()));
     auto mask = (1UL << bytes_remaining) - 1;
@@ -1102,20 +1103,20 @@ SelectPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
     MIVEC pdata;
 
     for (; i + SIMD_WIDTH <= bytes_per_line; i += SIMD_WIDTH) {
-      pdata = PredictVec<1>(current_row_buf + i, top_buf + i, left_buf + i,
-                            topleft_buf + i);
+      pdata =
+          PredictVec<1>(current_row_buf, top_buf, left_buf, topleft_buf, i);
       AddApproxCost(cost1, pdata, bit_costs);
 
-      pdata = PredictVec<2>(current_row_buf + i, top_buf + i, left_buf + i,
-                            topleft_buf + i);
+      pdata =
+          PredictVec<2>(current_row_buf, top_buf, left_buf, topleft_buf, i);
       AddApproxCost(cost2, pdata, bit_costs);
 
-      pdata = PredictVec<3>(current_row_buf + i, top_buf + i, left_buf + i,
-                            topleft_buf + i);
+      pdata =
+          PredictVec<3>(current_row_buf, top_buf, left_buf, topleft_buf, i);
       AddApproxCost(cost3, pdata, bit_costs);
 
-      pdata = PredictVec<4>(current_row_buf + i, top_buf + i, left_buf + i,
-                            topleft_buf + i);
+      pdata =
+          PredictVec<4>(current_row_buf, top_buf, left_buf, topleft_buf, i);
       AddApproxCost(cost4, pdata, bit_costs);
       MMSI(store)((MIVEC *)(paeth_data + i), pdata);
     }
@@ -1125,20 +1126,20 @@ SelectPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
     if (bytes_remaining) {
       auto maskv = MMSI(loadu)((MIVEC *)(kMaskVec - bytes_remaining));
 
-      pdata = PredictVec<1>(current_row_buf + i, top_buf + i, left_buf + i,
-                            topleft_buf + i);
+      pdata =
+          PredictVec<1>(current_row_buf, top_buf, left_buf, topleft_buf, i);
       AddApproxCost(cost1, pdata, bit_costs, maskv);
 
-      pdata = PredictVec<2>(current_row_buf + i, top_buf + i, left_buf + i,
-                            topleft_buf + i);
+      pdata =
+          PredictVec<2>(current_row_buf, top_buf, left_buf, topleft_buf, i);
       AddApproxCost(cost2, pdata, bit_costs, maskv);
 
-      pdata = PredictVec<3>(current_row_buf + i, top_buf + i, left_buf + i,
-                            topleft_buf + i);
+      pdata =
+          PredictVec<3>(current_row_buf, top_buf, left_buf, topleft_buf, i);
       AddApproxCost(cost3, pdata, bit_costs, maskv);
 
-      pdata = PredictVec<4>(current_row_buf + i, top_buf + i, left_buf + i,
-                            topleft_buf + i);
+      pdata =
+          PredictVec<4>(current_row_buf, top_buf, left_buf, topleft_buf, i);
       AddApproxCost(cost4, pdata, bit_costs, maskv);
       MMSI(store)((MIVEC *)(paeth_data + i), pdata);
     }
