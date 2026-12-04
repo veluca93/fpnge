@@ -12,13 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#ifndef FPNGE_SELF_INCLUDE
+
 #include "fpnge.h"
 #include <algorithm>
+#include <array>
 #include <assert.h>
+#include <cstddef>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <utility>
 #include <vector>
 
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -50,8 +55,80 @@
 #endif
 #endif
 
-#ifdef __AVX2__
+#if defined(__AVX2__) || defined(__SSE4_1__)
 #include <immintrin.h>
+#else
+#error Requires SSE4.1 support minimum
+#endif
+
+#if (defined(__clang__) || defined(__GNUC__)) && !defined(_MSC_VER) &&         \
+    defined(PLATFORM_AMD64) && defined(__SSE4_1__) && !defined(__AVX2__) &&    \
+    !defined(FPNGE_DISABLE_DYNAMIC_DISPATCH)
+#define FPNGE_ENABLE_DYNAMIC_DISPATCH 1
+#else
+#define FPNGE_ENABLE_DYNAMIC_DISPATCH 0
+#endif
+
+#if FPNGE_ENABLE_DYNAMIC_DISPATCH
+#define FPNGE_SELF_INCLUDE
+
+namespace {
+namespace sse41 {
+#define FPNGE_AVX2 0
+#include "fpnge.cc"
+#undef FPNGE_AVX2
+} // namespace sse41
+
+#ifdef __clang__
+#pragma clang attribute push(                                                  \
+    __attribute__((target("avx,avx2,pclmul"))), apply_to = function)
+#elif defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpsabi"
+#pragma GCC target("avx,avx2,pclmul")
+#endif
+namespace avx2 {
+#define FPNGE_AVX2 1
+#define FPNGE_PCLMUL 1
+#include "fpnge.cc"
+#undef FPNGE_AVX2
+#undef FPNGE_PCLMUL
+} // namespace avx2
+#ifdef __clang__
+#pragma clang attribute pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#pragma GCC pop_options
+#endif
+} // namespace
+
+extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
+                              const void *data, size_t width, size_t row_stride,
+                              size_t height, void *output,
+                              const struct FPNGEOptions *options) {
+  if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("pclmul")) {
+    return avx2::FPNGEEncodeImpl(bytes_per_channel, num_channels, data, width,
+                                 row_stride, height, output, options);
+  }
+  return sse41::FPNGEEncodeImpl(bytes_per_channel, num_channels, data, width,
+                                row_stride, height, output, options);
+}
+
+#undef FPNGE_SELF_INCLUDE
+#else // !FPNGE_ENABLE_DYNAMIC_DISPATCH
+#ifdef __AVX2__
+#define FPNGE_AVX2 1
+#else
+#define FPNGE_AVX2 0
+#endif
+#endif // FPNGE_ENABLE_DYNAMIC_DISPATCH
+
+#endif // !FPNGE_SELF_INCLUDE
+
+#if defined(FPNGE_SELF_INCLUDE) || !FPNGE_ENABLE_DYNAMIC_DISPATCH
+
+#if FPNGE_AVX2
 #define MM(f) _mm256_##f
 #define MMSI(f) _mm256_##f##_si256
 #define MIVEC __m256i
@@ -68,12 +145,11 @@
 #else
 // _mm256_insert_epi32 is unavailable on MSVC 19.0, so prefer the following
 #define INT2VEC(v)                                                             \
-  _mm256_inserti128_si256(_mm256_setzero_si256(), _mm_cvtsi32_si128(v), 0);
+  _mm256_inserti128_si256(_mm256_setzero_si256(), _mm_cvtsi32_si128(v), 0)
 #endif
 #define SIMD_WIDTH 32
 #define SIMD_MASK 0xffffffffU
-#elif defined(__SSE4_1__)
-#include <nmmintrin.h>
+#else
 #define MM(f) _mm_##f
 #define MMSI(f) _mm_##f##_si128
 #define MIVEC __m128i
@@ -81,8 +157,6 @@
 #define INT2VEC _mm_cvtsi32_si128
 #define SIMD_WIDTH 16
 #define SIMD_MASK 0xffffU
-#else
-#error Requires SSE4.1 support minium
 #endif
 
 namespace {
@@ -407,10 +481,7 @@ static void WriteHuffmanCode(const HuffmanTable &table,
   writer->Write(4, 0b1000);
 }
 
-#ifdef __PCLMUL__
-} // namespace
-#include <wmmintrin.h>
-namespace {
+#if defined(FPNGE_PCLMUL) || defined(__PCLMUL__)
 alignas(32) static const uint8_t pshufb_shf_table[] = {
     0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a,
     0x8b, 0x8c, 0x8d, 0x8e, 0x8f, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05,
@@ -533,11 +604,6 @@ public:
   }
 };
 #else
-} // namespace
-#include <array>
-#include <cstddef>
-#include <utility>
-namespace {
 // from https://joelfilho.com/blog/2020/compile_time_lookup_tables_in_cpp/
 template <std::size_t Length, typename Generator, std::size_t... Indexes>
 constexpr auto lut_impl(Generator &&f, std::index_sequence<Indexes...>) {
@@ -613,7 +679,7 @@ static void UpdateAdler32(uint32_t &s1, uint32_t &s2, uint8_t byte) {
 
 static uint32_t hadd(MIVEC v) {
   auto sum =
-#ifdef __AVX2__
+#if FPNGE_AVX2
       _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
 #else
       v;
@@ -850,7 +916,7 @@ static FORCE_INLINE void WriteBitsLong(MIVEC nbits, MIVEC bits_lo,
   // aggregate nbits
   alignas(16) uint16_t nbits_a[SIMD_WIDTH / 4];
   auto bit_count = MM(maddubs_epi16)(nbits, MM(set1_epi8)(1));
-#ifdef __AVX2__
+#if FPNGE_AVX2
   auto bit_count2 = _mm_hadd_epi16(_mm256_castsi256_si128(bit_count),
                                    _mm256_extracti128_si256(bit_count, 1));
   _mm_store_si128((__m128i *)nbits_a, bit_count2);
@@ -887,7 +953,7 @@ static FORCE_INLINE void WriteBitsLong(MIVEC nbits, MIVEC bits_lo,
 
   auto bits0_32_lo = MMSI(and)(bits0, MM(set1_epi32)(0xFFFF));
   auto bits1_32_lo = MMSI(and)(bits1, MM(set1_epi32)(0xFFFF));
-#ifdef __AVX2__
+#if FPNGE_AVX2
   auto bits0_32_hi = MM(sllv_epi32)(MM(srli_epi32)(bits0, 16), nbits0_32_lo);
   auto bits1_32_hi = MM(sllv_epi32)(MM(srli_epi32)(bits1, 16), nbits1_32_lo);
 #else
@@ -914,7 +980,7 @@ static FORCE_INLINE void WriteBitsLong(MIVEC nbits, MIVEC bits_lo,
   auto bits1_32 = MMSI(or)(bits1_32_lo, bits1_32_hi);
 
   // 32 -> 64
-#ifdef __AVX2__
+#if FPNGE_AVX2
   auto nbits_inv0_64_lo = MM(subs_epu8)(MM(set1_epi64x)(32), nbits0);
   auto nbits_inv1_64_lo = MM(subs_epu8)(MM(set1_epi64x)(32), nbits1);
   bits0 = MM(sllv_epi32)(bits0_32, nbits_inv0_64_lo);
@@ -958,7 +1024,7 @@ static FORCE_INLINE void WriteBitsLong(MIVEC nbits, MIVEC bits_lo,
   MMSI(store)((MIVEC *)bits_a, bits0);
   MMSI(store)((MIVEC *)bits_a + 1, bits1);
 
-#ifdef __AVX2__
+#if FPNGE_AVX2
   constexpr uint8_t kPerm[] = {0, 1, 4, 5, 2, 3, 6, 7};
 #else
   constexpr uint8_t kPerm[] = {0, 1, 2, 3};
@@ -1010,7 +1076,7 @@ static FORCE_INLINE void WriteBitsShort(MIVEC nbits, MIVEC bits,
   auto nbits_32_lo = MMSI(and)(nbits, MM(set1_epi32)(0xFFFF));
   auto bits_32_lo = MMSI(and)(bits, MM(set1_epi32)(0xFFFF));
   auto bits_32_hi = MM(srli_epi32)(bits, 16);
-#ifdef __AVX2__
+#if FPNGE_AVX2
   bits_32_hi = MM(sllv_epi32)(bits_32_hi, nbits_32_lo);
 #else
   // need to avoid overflow when converting float -> int, because it converts to
@@ -1025,7 +1091,7 @@ static FORCE_INLINE void WriteBitsShort(MIVEC nbits, MIVEC bits,
   bits = MMSI(or)(bits_32_lo, bits_32_hi);
 
   // 32 -> 64
-#ifdef __AVX2__
+#if FPNGE_AVX2
   auto nbits_inv_64_lo = MM(subs_epu8)(MM(set1_epi64x)(32), nbits);
   bits = MM(sllv_epi32)(bits, nbits_inv_64_lo);
   bits = MM(srlv_epi64)(bits, nbits_inv_64_lo);
@@ -1041,7 +1107,7 @@ static FORCE_INLINE void WriteBitsShort(MIVEC nbits, MIVEC bits,
 #endif
 
   auto nbits2 = _mm_hadd_epi32(
-#ifdef __AVX2__
+#if FPNGE_AVX2
       _mm256_castsi256_si128(nbits), _mm256_extracti128_si256(nbits, 1)
 #else
       nbits, nbits
@@ -1567,7 +1633,11 @@ void CopyRow(unsigned char *dst, const unsigned char *src, size_t nb_channels,
 
 } // namespace
 
+#ifdef FPNGE_SELF_INCLUDE
+static size_t FPNGEEncodeImpl(size_t bytes_per_channel, size_t num_channels,
+#else
 extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
+#endif
                               const void *data, size_t width, size_t row_stride,
                               size_t height, void *output,
                               const struct FPNGEOptions *options) {
@@ -1716,3 +1786,13 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
 
   return writer.bytes_written;
 }
+
+#undef MM
+#undef MMSI
+#undef MIVEC
+#undef BCAST128
+#undef INT2VEC
+#undef SIMD_WIDTH
+#undef SIMD_MASK
+
+#endif // defined(FPNGE_SELF_INCLUDE) || !FPNGE_ENABLE_DYNAMIC_DISPATCH

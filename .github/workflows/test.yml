@@ -33,6 +33,9 @@ jobs:
             -Ibuild build/lodepng_fuzz.o fpnge.cc fpnge_fuzzer.cc -o build/fpnge_fuzzer
           ./build/fpnge_fuzzer -max_total_time=10
           clang++ -O2 -g -msse4.1 -mno-pclmul -Wall -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
+            -Ibuild build/lodepng_fuzz.o fpnge.cc fpnge_fuzzer.cc -o build/fpnge_fuzzer_dispatch
+          ./build/fpnge_fuzzer_dispatch -max_total_time=10
+          clang++ -O2 -g -msse4.1 -mno-pclmul -DFPNGE_DISABLE_DYNAMIC_DISPATCH -Wall -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
             -Ibuild build/lodepng_fuzz.o fpnge.cc fpnge_fuzzer.cc -o build/fpnge_fuzzer_nopclmul
           ./build/fpnge_fuzzer_nopclmul -max_total_time=10
 
