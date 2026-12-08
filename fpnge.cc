@@ -31,9 +31,6 @@
 #define FORCE_INLINE __forceinline
 #define __SSE4_1__ 1
 #define __PCLMUL__ 1
-#ifdef __AVX2__
-#define __BMI2__ 1
-#endif
 #else
 #define FORCE_INLINE_LAMBDA __attribute__((always_inline))
 #define FORCE_INLINE __attribute__((always_inline)) inline
@@ -43,16 +40,6 @@
     defined(_M_X64) || defined(_M_AMD64) ||                                    \
     (defined(_WIN64) && !defined(_M_ARM64))
 #define PLATFORM_AMD64 1
-#endif
-
-#if !defined(FPNGE_USE_PEXT)
-#if defined(__BMI2__) && defined(PLATFORM_AMD64) &&                            \
-    !defined(__tune_znver1__) && !defined(__tune_znver2__) &&                  \
-    !defined(__tune_bdver4__)
-#define FPNGE_USE_PEXT 1
-#else
-#define FPNGE_USE_PEXT 0
-#endif
 #endif
 
 #if defined(__AVX2__) || defined(__SSE4_1__)
@@ -81,12 +68,12 @@ namespace sse41 {
 
 #ifdef __clang__
 #pragma clang attribute push(                                                  \
-    __attribute__((target("avx,avx2,pclmul"))), apply_to = function)
+    __attribute__((target("avx,avx2,pclmul,bmi2"))), apply_to = function)
 #elif defined(__GNUC__)
 #pragma GCC push_options
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpsabi"
-#pragma GCC target("avx,avx2,pclmul")
+#pragma GCC target("avx,avx2,pclmul,bmi2")
 #endif
 namespace avx2 {
 #define FPNGE_AVX2 1
@@ -107,7 +94,8 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
                               const void *data, size_t width, size_t row_stride,
                               size_t height, void *output,
                               const struct FPNGEOptions *options) {
-  if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("pclmul")) {
+  if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("pclmul") &&
+      __builtin_cpu_supports("bmi2")) {
     return avx2::FPNGEEncodeImpl(bytes_per_channel, num_channels, data, width,
                                  row_stride, height, output, options);
   }
@@ -900,37 +888,6 @@ static FORCE_INLINE void WriteBitsLong(MIVEC nbits, MIVEC bits_lo,
                                        BitWriter *__restrict writer) {
 
   // Merge bits_lo and bits_hi in 16-bit "bits".
-#if FPNGE_USE_PEXT
-  auto bits0 = MM(unpacklo_epi8)(bits_lo, bits_hi);
-  auto bits1 = MM(unpackhi_epi8)(bits_lo, bits_hi);
-
-  // convert nbits into a mask
-  auto nbits_hi = MM(sub_epi8)(nbits, MM(set1_epi8)(mid_lo_nbits));
-  auto nbits0 = MM(unpacklo_epi8)(nbits, nbits_hi);
-  auto nbits1 = MM(unpackhi_epi8)(nbits, nbits_hi);
-  const auto nbits_to_mask =
-      BCAST128(_mm_set_epi32(0xffffffff, 0xffffffff, 0x7f3f1f0f, 0x07030100));
-  auto bitmask0 = MM(shuffle_epi8)(nbits_to_mask, nbits0);
-  auto bitmask1 = MM(shuffle_epi8)(nbits_to_mask, nbits1);
-
-  // aggregate nbits
-  alignas(16) uint16_t nbits_a[SIMD_WIDTH / 4];
-  auto bit_count = MM(maddubs_epi16)(nbits, MM(set1_epi8)(1));
-#if FPNGE_AVX2
-  auto bit_count2 = _mm_hadd_epi16(_mm256_castsi256_si128(bit_count),
-                                   _mm256_extracti128_si256(bit_count, 1));
-  _mm_store_si128((__m128i *)nbits_a, bit_count2);
-#else
-  bit_count = _mm_hadd_epi16(bit_count, bit_count);
-  _mm_storel_epi64((__m128i *)nbits_a, bit_count);
-#endif
-
-  alignas(SIMD_WIDTH) uint64_t bitmask_a[SIMD_WIDTH / 4];
-  MMSI(store)((MIVEC *)bitmask_a, bitmask0);
-  MMSI(store)((MIVEC *)bitmask_a + 1, bitmask1);
-
-#else
-
   auto nbits0 = MM(unpacklo_epi8)(nbits, MMSI(setzero)());
   auto nbits1 = MM(unpackhi_epi8)(nbits, MMSI(setzero)());
   MIVEC bits0, bits1;
@@ -1018,8 +975,6 @@ static FORCE_INLINE void WriteBitsLong(MIVEC nbits, MIVEC bits_lo,
   alignas(SIMD_WIDTH) uint32_t nbits_a[SIMD_WIDTH / 4];
   MMSI(store)((MIVEC *)nbits_a, nbits01);
 
-#endif
-
   alignas(SIMD_WIDTH) uint64_t bits_a[SIMD_WIDTH / 4];
   MMSI(store)((MIVEC *)bits_a, bits0);
   MMSI(store)((MIVEC *)bits_a + 1, bits1);
@@ -1032,9 +987,6 @@ static FORCE_INLINE void WriteBitsLong(MIVEC nbits, MIVEC bits_lo,
 
   for (size_t ii = 0; ii < SIMD_WIDTH / 4; ii++) {
     uint64_t bits = bits_a[kPerm[ii]];
-#if FPNGE_USE_PEXT
-    bits = _pext_u64(bits, bitmask_a[kPerm[ii]]);
-#endif
     auto count = nbits_a[ii];
     writer->Write(count, bits);
   }
@@ -1043,21 +995,6 @@ static FORCE_INLINE void WriteBitsLong(MIVEC nbits, MIVEC bits_lo,
 // as above, but where nbits <= 8, so we can ignore bits_hi
 static FORCE_INLINE void WriteBitsShort(MIVEC nbits, MIVEC bits,
                                         BitWriter *__restrict writer) {
-
-#if FPNGE_USE_PEXT
-  // convert nbits into a mask
-  auto bitmask = MM(shuffle_epi8)(
-      BCAST128(_mm_set_epi32(0xffffffff, 0xffffffff, 0x7f3f1f0f, 0x07030100)),
-      nbits);
-  auto bit_count = MM(sad_epu8)(nbits, MMSI(setzero)());
-
-  alignas(SIMD_WIDTH) uint64_t nbits_a[SIMD_WIDTH / 8];
-  MMSI(store)((MIVEC *)nbits_a, bit_count);
-  alignas(SIMD_WIDTH) uint64_t bits_a[SIMD_WIDTH / 8];
-  MMSI(store)((MIVEC *)bits_a, bits);
-  alignas(SIMD_WIDTH) uint64_t bitmask_a[SIMD_WIDTH / 8];
-  MMSI(store)((MIVEC *)bitmask_a, bitmask);
-#else
   // 8 -> 16
   auto prod = MM(slli_epi16)(
       MM(shuffle_epi8)(BCAST128(_mm_set_epi32(
@@ -1120,13 +1057,8 @@ static FORCE_INLINE void WriteBitsShort(MIVEC nbits, MIVEC bits,
   _mm_store_si128((__m128i *)nbits_a, nbits2);
   MMSI(store)((MIVEC *)bits_a, bits);
 
-#endif
-
   for (size_t ii = 0; ii < SIMD_WIDTH / 8; ii++) {
     uint64_t bits64 = bits_a[ii];
-#if FPNGE_USE_PEXT
-    bits64 = _pext_u64(bits64, bitmask_a[ii]);
-#endif
     if (nbits_a[ii] + writer->bits_in_buffer > 63) {
       // hope this case rarely occurs
       writer->Write(16, bits64 & 0xffff);
@@ -1316,9 +1248,7 @@ EncodeOneRow(size_t bytes_per_line, const unsigned char *current_row_buf,
       nbits = MM(blendv_epi8)(MM(set1_epi8)(table.mid_nbits), nbits, use_lowhi);
       bits_lo = MM(blendv_epi8)(bits_mid_lo, bits_lo, use_lowhi);
 
-#if !FPNGE_USE_PEXT
       bits_hi = MMSI(andnot)(use_lowhi, bits_hi);
-#endif
 
       WriteBitsLong(nbits, bits_lo, bits_hi, table.mid_nbits - 4, writer);
     } else {
