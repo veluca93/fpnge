@@ -126,15 +126,15 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
      (!defined(__APPLE__) || __clang_major__ >= 7)) ||                         \
     (defined(__GNUC__) && __GNUC__ >= 10) ||                                   \
     (defined(_MSC_VER) && _MSC_VER >= 1910)
-#define INT2VEC(v) _mm256_zextsi128_si256(_mm_cvtsi32_si128(v))
+#define ZEXT128(v) _mm256_zextsi128_si256(v)
 #elif defined(__OPTIMIZE__)
 // technically incorrect, but should work fine most of the time
-#define INT2VEC(v) _mm256_castsi128_si256(_mm_cvtsi32_si128(v))
+#define ZEXT128(v) _mm256_castsi128_si256(v)
 #else
 // _mm256_insert_epi32 is unavailable on MSVC 19.0, so prefer the following
-#define INT2VEC(v)                                                             \
-  _mm256_inserti128_si256(_mm256_setzero_si256(), _mm_cvtsi32_si128(v), 0)
+#define ZEXT128(v) _mm256_inserti128_si256(_mm256_setzero_si256(), (v), 0)
 #endif
+#define INT2VEC(v) ZEXT128(_mm_cvtsi32_si128(v))
 #define SIMD_WIDTH 32
 #define SIMD_MASK 0xffffffffU
 #else
@@ -142,6 +142,7 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
 #define MMSI(f) _mm_##f##_si128
 #define MIVEC __m128i
 #define BCAST128(v) (v)
+#define ZEXT128(v) (v)
 #define INT2VEC _mm_cvtsi32_si128
 #define SIMD_WIDTH 16
 #define SIMD_MASK 0xffffU
@@ -740,36 +741,54 @@ ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
   for (; i + SIMD_WIDTH <= bytes_per_line; i += SIMD_WIDTH) {
     auto pdata = PredictVec<predictor>(current_row_buf, top_buf, left_buf,
                                        topleft_buf, i);
-    unsigned pdatais0 =
+    uint32_t pdatais0 =
         MM(movemask_epi8)(MM(cmpeq_epi8)(pdata, MMSI(setzero)()));
     if (pdatais0 == SIMD_MASK) {
       run += SIMD_WIDTH;
-    } else {
+#if FPNGE_AVX2
+    } else if ((pdatais0 & 0xFFFFu) == 0xFFFFu) {
+      cb_rle(run + 16);
+      run = 0;
+      cb(ZEXT128(_mm256_extracti128_si256(pdata, 1)), 16);
+    } else if ((pdatais0 >> 16) == 0xFFFFu) {
       if (run != 0) {
         cb_rle(run);
       }
-      run = 0;
+      cb(pdata, 16);
+      run = 16;
+#endif
+    } else {
+      if (run != 0) {
+        cb_rle(run);
+        run = 0;
+      }
       cb(pdata, SIMD_WIDTH);
     }
     cb_adl(pdata, SIMD_WIDTH, i);
   }
-  size_t bytes_remaining =
-      bytes_per_line ^ i; // equivalent to `bytes_per_line - i`
+  size_t bytes_remaining = bytes_per_line - i;
   if (bytes_remaining) {
     auto pdata = PredictVec<predictor>(current_row_buf, top_buf, left_buf,
                                        topleft_buf, i);
-    unsigned pdatais0 =
+    uint32_t pdatais0 =
         MM(movemask_epi8)(MM(cmpeq_epi8)(pdata, MMSI(setzero)()));
-    auto mask = (1UL << bytes_remaining) - 1;
-
-    if ((pdatais0 & mask) == mask && run + bytes_remaining >= 16) {
-      run += bytes_remaining;
-    } else {
-      if (run != 0) {
-        cb_rle(run);
+    for (size_t off = 0; off < bytes_remaining; off += 16) {
+      size_t len = std::min<size_t>(16, bytes_remaining - off);
+      uint32_t mask = (1u << len) - 1;
+      if (((pdatais0 >> off) & mask) == mask && run + len >= 16) {
+        run += len;
+      } else {
+        if (run != 0) {
+          cb_rle(run);
+          run = 0;
+        }
+#if FPNGE_AVX2
+        cb(off == 0 ? pdata : ZEXT128(_mm256_extracti128_si256(pdata, 1)),
+           len);
+#else
+        cb(pdata, len);
+#endif
       }
-      run = 0;
-      cb(pdata, bytes_remaining);
     }
     cb_adl(pdata, bytes_remaining, i);
   }
@@ -1721,6 +1740,7 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
 #undef MMSI
 #undef MIVEC
 #undef BCAST128
+#undef ZEXT128
 #undef INT2VEC
 #undef SIMD_WIDTH
 #undef SIMD_MASK
