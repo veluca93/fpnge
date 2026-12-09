@@ -29,11 +29,13 @@
 #if defined(_MSC_VER) && !defined(__clang__)
 #define FORCE_INLINE_LAMBDA
 #define FORCE_INLINE __forceinline
+#define NOINLINE __declspec(noinline)
 #define __SSE4_1__ 1
 #define __PCLMUL__ 1
 #else
 #define FORCE_INLINE_LAMBDA __attribute__((always_inline))
 #define FORCE_INLINE __attribute__((always_inline)) inline
+#define NOINLINE __attribute__((noinline))
 #endif
 
 #if defined(__x86_64__) || defined(__amd64__) || defined(__LP64) ||            \
@@ -90,17 +92,24 @@ namespace avx2 {
 #endif
 } // namespace
 
+using EncodeImplFn = size_t (*)(size_t, size_t, const void *, size_t, size_t,
+                                size_t, void *, const struct FPNGEOptions *);
+
+static NOINLINE EncodeImplFn SelectEncodeImpl() {
+  if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("pclmul") &&
+      __builtin_cpu_supports("bmi2")) {
+    return &avx2::FPNGEEncodeImpl;
+  }
+  return &sse41::FPNGEEncodeImpl;
+}
+
 extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
                               const void *data, size_t width, size_t row_stride,
                               size_t height, void *output,
                               const struct FPNGEOptions *options) {
-  if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("pclmul") &&
-      __builtin_cpu_supports("bmi2")) {
-    return avx2::FPNGEEncodeImpl(bytes_per_channel, num_channels, data, width,
-                                 row_stride, height, output, options);
-  }
-  return sse41::FPNGEEncodeImpl(bytes_per_channel, num_channels, data, width,
-                                row_stride, height, output, options);
+  static const EncodeImplFn impl = SelectEncodeImpl();
+  return impl(bytes_per_channel, num_channels, data, width, row_stride, height,
+              output, options);
 }
 
 #undef FPNGE_SELF_INCLUDE
@@ -1583,7 +1592,8 @@ void CopyRow(unsigned char *dst, const unsigned char *src, size_t nb_channels,
 } // namespace
 
 #ifdef FPNGE_SELF_INCLUDE
-static size_t FPNGEEncodeImpl(size_t bytes_per_channel, size_t num_channels,
+static NOINLINE size_t FPNGEEncodeImpl(size_t bytes_per_channel,
+                                       size_t num_channels,
 #else
 extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
 #endif
