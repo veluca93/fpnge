@@ -1281,26 +1281,59 @@ static FORCE_INLINE bool LookupHuffman(MIVEC bytes, size_t bytes_in_vec,
   return false;
 }
 
-static void
-EncodeOneRow(size_t bytes_per_line, const unsigned char *current_row_buf,
-             const unsigned char *top_buf, const unsigned char *left_buf,
-             const unsigned char *topleft_buf, unsigned char *paeth_data,
-             const HuffmanTable &table, uint32_t &s1, uint32_t &s2,
-             BitWriter *__restrict writer, const struct FPNGEOptions *options) {
-  uint8_t predictor =
-      SelectPredictor(bytes_per_line, current_row_buf, top_buf, left_buf,
-                      topleft_buf, paeth_data, table, options);
+template <bool is_partial>
+static FORCE_INLINE void EncodeVec(MIVEC bytes, size_t bytes_in_vec,
+                                   const EncodeLuts &luts, BitWriter &lw) {
+  MIVEC nbits, bits_lo, bits_hi;
+  if (LookupHuffman<is_partial>(bytes, bytes_in_vec, luts, nbits, bits_lo,
+                                bits_hi)) {
+    WriteBitsLong(nbits, bits_lo, bits_hi, bytes_in_vec, lw);
+  } else {
+    WriteBitsShort(nbits, bits_lo, bytes_in_vec, lw);
+  }
+}
 
-  writer->Write(table.first16_nbits[predictor], table.first16_bits[predictor]);
-  UpdateAdler32(s1, s2, predictor);
+static NOINLINE void EncodePartialChunk(const MIVEC bytes,
+                                          const size_t bytes_in_vec,
+                                          const HuffmanTable &table,
+                                          BitWriter *__restrict writer) {
+  BitWriter lw = *writer;
+  EncodeLuts luts(table);
+  EncodeVec<true>(bytes, bytes_in_vec, luts, lw);
+  *writer = lw;
+}
 
+static NOINLINE void EncodeRLE(size_t run, const HuffmanTable &table,
+                               BitWriter *__restrict writer) {
+  BitWriter lw = *writer;
+  lw.Write(table.first16_nbits[0], table.first16_bits[0]);
+  ForAllRLESymbols(run, [&](size_t len, size_t count) {
+    uint32_t bits = (table.dist_bits << table.lz77_length_nbits[len]) |
+                    table.lz77_length_bits[len];
+    auto nbits = table.lz77_length_nbits[len] + table.dist_nbits;
+    while (count--) {
+      lw.Write(nbits, bits);
+    }
+  });
+  *writer = lw;
+}
+
+template <size_t predictor>
+static NOINLINE void
+EncodeRowImpl(size_t bytes_per_line,
+              const unsigned char *__restrict current_row_buf,
+              const unsigned char *__restrict top_buf,
+              const unsigned char *__restrict left_buf,
+              const unsigned char *__restrict topleft_buf,
+              const HuffmanTable &table, uint32_t &s1, uint32_t &s2,
+              BitWriter *__restrict writer) {
   auto adler_accum_s1 = INT2VEC(s1);
   auto adler_accum_s2 = INT2VEC(s2);
   auto adler_s1_sum = MMSI(setzero)();
 
   uint16_t bytes_since_flush = 1;
 
-  auto flush_adler = [&]() {
+  auto flush_adler = [&]() FORCE_INLINE_LAMBDA {
     adler_accum_s2 = MM(add_epi32)(
         adler_accum_s2, MM(slli_epi32)(adler_s1_sum, SIMD_WIDTH == 32 ? 5 : 4));
     adler_s1_sum = MMSI(setzero)();
@@ -1318,17 +1351,20 @@ EncodeOneRow(size_t bytes_per_line, const unsigned char *current_row_buf,
 
   BitWriter lw = *writer;
   EncodeLuts luts(table);
-  auto encode_chunk_cb = [&](const MIVEC bytes, const size_t bytes_in_vec) {
-    MIVEC nbits, bits_lo, bits_hi;
-    if (LookupHuffman<true>(bytes, bytes_in_vec, luts, nbits, bits_lo,
-                            bits_hi)) {
-      WriteBitsLong(nbits, bits_lo, bits_hi, bytes_in_vec, lw);
-    } else {
-      WriteBitsShort(nbits, bits_lo, bytes_in_vec, lw);
-    }
+
+  auto encode_full_cb = [&](const MIVEC bytes) FORCE_INLINE_LAMBDA {
+    EncodeVec<false>(bytes, SIMD_WIDTH, luts, lw);
   };
 
-  auto adler_chunk_cb = [&](const MIVEC pdata, size_t bytes_in_vec, size_t) {
+  auto encode_partial_cb = [&](const MIVEC bytes,
+                               const size_t bytes_in_vec) FORCE_INLINE_LAMBDA {
+    *writer = lw;
+    EncodePartialChunk(bytes, bytes_in_vec, table, writer);
+    lw = *writer;
+  };
+
+  auto adler_chunk_cb = [&](const MIVEC pdata, size_t bytes_in_vec,
+                            size_t) FORCE_INLINE_LAMBDA {
     bytes_since_flush += bytes_in_vec;
     auto bytes = pdata;
 
@@ -1362,35 +1398,54 @@ EncodeOneRow(size_t bytes_per_line, const unsigned char *current_row_buf,
     }
   };
 
-  auto encode_rle_cb = [&](size_t run) {
-    lw.Write(table.first16_nbits[0], table.first16_bits[0]);
-    ForAllRLESymbols(run, [&](size_t len, size_t count) {
-      uint32_t bits = (table.dist_bits << table.lz77_length_nbits[len]) |
-                      table.lz77_length_bits[len];
-      auto nbits = table.lz77_length_nbits[len] + table.dist_nbits;
-      while (count--) {
-        lw.Write(nbits, bits);
-      }
-    });
+  auto encode_rle_cb = [&](size_t run) FORCE_INLINE_LAMBDA {
+    *writer = lw;
+    EncodeRLE(run, table, writer);
+    lw = *writer;
   };
 
-  auto encode_full_cb = [&](const MIVEC pdata) FORCE_INLINE_LAMBDA {
-    encode_chunk_cb(pdata, SIMD_WIDTH);
-  };
-
-  if (options->predictor > 4 && predictor == 4) {
-    // re-use Paeth data
-    ProcessRow<0>(bytes_per_line, paeth_data, nullptr, nullptr, nullptr,
-                  encode_full_cb, encode_chunk_cb, adler_chunk_cb,
-                  encode_rle_cb);
-  } else {
-    ProcessRow(predictor, bytes_per_line, current_row_buf, top_buf, left_buf,
-               topleft_buf, encode_full_cb, encode_chunk_cb, adler_chunk_cb,
-               encode_rle_cb);
-  }
+  ProcessRow<predictor>(bytes_per_line, current_row_buf, top_buf, left_buf,
+                        topleft_buf, encode_full_cb, encode_partial_cb,
+                        adler_chunk_cb, encode_rle_cb);
 
   flush_adler();
   *writer = lw;
+}
+
+static void
+EncodeOneRow(size_t bytes_per_line, const unsigned char *current_row_buf,
+             const unsigned char *top_buf, const unsigned char *left_buf,
+             const unsigned char *topleft_buf, unsigned char *paeth_data,
+             const HuffmanTable &table, uint32_t &s1, uint32_t &s2,
+             BitWriter *__restrict writer, const struct FPNGEOptions *options) {
+  uint8_t predictor =
+      SelectPredictor(bytes_per_line, current_row_buf, top_buf, left_buf,
+                      topleft_buf, paeth_data, table, options);
+
+  writer->Write(table.first16_nbits[predictor], table.first16_bits[predictor]);
+  UpdateAdler32(s1, s2, predictor);
+
+  if (options->predictor > 4 && predictor == 4) {
+    // re-use Paeth data
+    EncodeRowImpl<0>(bytes_per_line, paeth_data, nullptr, nullptr, nullptr,
+                     table, s1, s2, writer);
+  } else if (predictor == 1) {
+    EncodeRowImpl<1>(bytes_per_line, current_row_buf, top_buf, left_buf,
+                     topleft_buf, table, s1, s2, writer);
+  } else if (predictor == 2) {
+    EncodeRowImpl<2>(bytes_per_line, current_row_buf, top_buf, left_buf,
+                     topleft_buf, table, s1, s2, writer);
+  } else if (predictor == 3) {
+    EncodeRowImpl<3>(bytes_per_line, current_row_buf, top_buf, left_buf,
+                     topleft_buf, table, s1, s2, writer);
+  } else if (predictor == 4) {
+    EncodeRowImpl<4>(bytes_per_line, current_row_buf, top_buf, left_buf,
+                     topleft_buf, table, s1, s2, writer);
+  } else {
+    assert(predictor == 0);
+    EncodeRowImpl<0>(bytes_per_line, current_row_buf, top_buf, left_buf,
+                     topleft_buf, table, s1, s2, writer);
+  }
 }
 
 static void
