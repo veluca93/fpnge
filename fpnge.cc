@@ -689,8 +689,8 @@ static uint32_t hadd(MIVEC v) {
 #else
       v;
 #endif
-  sum = _mm_hadd_epi32(sum, sum);
-  sum = _mm_hadd_epi32(sum, sum);
+  sum = _mm_add_epi32(sum, _mm_srli_si128(sum, 8));
+  sum = _mm_add_epi32(sum, _mm_srli_si128(sum, 4));
   return _mm_cvtsi128_si32(sum);
 }
 
@@ -1038,8 +1038,11 @@ static FORCE_INLINE void WriteBitsLong(MIVEC nbits, MIVEC bits_lo,
 }
 
 // as above, but where nbits <= 8, so we can ignore bits_hi
-static FORCE_INLINE void WriteBitsShort(MIVEC nbits, MIVEC bits,
-                                        BitWriter *__restrict writer) {
+static FORCE_INLINE void PackBitsShort(MIVEC nbits, MIVEC bits,
+                                       uint64_t *nbits_a, uint64_t *bits_a) {
+  auto bit_count = MM(sad_epu8)(nbits, MMSI(setzero)());
+  MMSI(store)((MIVEC *)nbits_a, bit_count);
+
   // 8 -> 16
   auto prod = MM(slli_epi16)(
       MM(shuffle_epi8)(BCAST128(_mm_set_epi32(
@@ -1088,29 +1091,30 @@ static FORCE_INLINE void WriteBitsShort(MIVEC nbits, MIVEC bits,
   bits = MMSI(or)(bits_64_lo, bits_64_hi);
 #endif
 
-  auto nbits2 = _mm_hadd_epi32(
-#if FPNGE_AVX2
-      _mm256_castsi256_si128(nbits), _mm256_extracti128_si256(nbits, 1)
-#else
-      nbits, nbits
-#endif
-  );
-
-  alignas(16) uint32_t nbits_a[4];
-  alignas(SIMD_WIDTH) uint64_t bits_a[SIMD_WIDTH / 8];
-
-  _mm_store_si128((__m128i *)nbits_a, nbits2);
   MMSI(store)((MIVEC *)bits_a, bits);
+}
 
-  for (size_t ii = 0; ii < SIMD_WIDTH / 8; ii++) {
-    uint64_t bits64 = bits_a[ii];
-    if (nbits_a[ii] + writer->bits_in_buffer > 63) {
-      // hope this case rarely occurs
-      writer->Write(16, bits64 & 0xffff);
-      bits64 >>= 16;
-      nbits_a[ii] -= 16;
-    }
-    writer->Write(nbits_a[ii], bits64);
+static FORCE_INLINE void EmitShortChunk(uint32_t count, uint64_t bits64,
+                                        BitWriter *__restrict writer) {
+  if (count + writer->bits_in_buffer > 63) {
+    // hope this case rarely occurs
+    writer->Write(16, bits64 & 0xffff);
+    bits64 >>= 16;
+    count -= 16;
+  }
+  writer->Write(count, bits64);
+}
+
+static FORCE_INLINE void WriteBitsShort(MIVEC nbits, MIVEC bits,
+                                        size_t bytes_in_vec,
+                                        BitWriter *__restrict writer) {
+  alignas(SIMD_WIDTH) uint64_t nbits_a[SIMD_WIDTH / 8];
+  alignas(SIMD_WIDTH) uint64_t bits_a[SIMD_WIDTH / 8];
+  PackBitsShort(nbits, bits, nbits_a, bits_a);
+
+  const size_t nchunks = (bytes_in_vec + 7) >> 3;
+  for (size_t ii = 0; ii < nchunks; ii++) {
+    EmitShortChunk(static_cast<uint32_t>(nbits_a[ii]), bits_a[ii], writer);
   }
 }
 
@@ -1320,7 +1324,7 @@ EncodeOneRow(size_t bytes_per_line, const unsigned char *current_row_buf,
                             bits_hi)) {
       WriteBitsLong(nbits, bits_lo, bits_hi, bytes_in_vec, writer);
     } else {
-      WriteBitsShort(nbits, bits_lo, writer);
+      WriteBitsShort(nbits, bits_lo, bytes_in_vec, writer);
     }
   };
 
