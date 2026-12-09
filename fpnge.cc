@@ -937,26 +937,12 @@ TryPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
   }
 }
 
-static FORCE_INLINE void WriteBitsLong(MIVEC nbits, MIVEC bits_lo,
-                                       MIVEC bits_hi, size_t mid_lo_nbits,
-                                       BitWriter *__restrict writer) {
-
-  // Merge bits_lo and bits_hi in 16-bit "bits".
+static FORCE_INLINE void PackBitsLong(MIVEC nbits, MIVEC bits_lo, MIVEC bits_hi,
+                                      uint32_t *nbits_a, uint64_t *bits_a) {
   auto nbits0 = MM(unpacklo_epi8)(nbits, MMSI(setzero)());
   auto nbits1 = MM(unpackhi_epi8)(nbits, MMSI(setzero)());
-  MIVEC bits0, bits1;
-  if (mid_lo_nbits == 8) {
-    bits0 = MM(unpacklo_epi8)(bits_lo, bits_hi);
-    bits1 = MM(unpackhi_epi8)(bits_lo, bits_hi);
-  } else {
-    auto nbits_shift = _mm_cvtsi32_si128(8 - mid_lo_nbits);
-    auto bits_lo_shifted = MM(sll_epi16)(bits_lo, nbits_shift);
-    bits0 = MM(unpacklo_epi8)(bits_lo_shifted, bits_hi);
-    bits1 = MM(unpackhi_epi8)(bits_lo_shifted, bits_hi);
-
-    bits0 = MM(srl_epi16)(bits0, nbits_shift);
-    bits1 = MM(srl_epi16)(bits1, nbits_shift);
-  }
+  MIVEC bits0 = MM(unpacklo_epi8)(bits_lo, bits_hi);
+  MIVEC bits1 = MM(unpackhi_epi8)(bits_lo, bits_hi);
 
   // 16 -> 32
   auto nbits0_32_lo = MMSI(and)(nbits0, MM(set1_epi32)(0xFFFF));
@@ -1022,16 +1008,22 @@ static FORCE_INLINE void WriteBitsLong(MIVEC nbits, MIVEC bits_lo,
   bits1 = MMSI(or)(bits1_64_lo, bits1_64_hi);
 #endif
 
-  auto nbits01 = MM(hadd_epi32)(nbits0, nbits1);
+  auto bit_count = MM(maddubs_epi16)(nbits, MM(set1_epi8)(1));
+  auto nbits01 = MM(madd_epi16)(bit_count, MM(set1_epi16)(1));
 
-  // nbits_a <= 40 as we have at most 10 bits per symbol, so the call to the
+  // nbits_a <= 48 as we have at most 12 bits per symbol, so the call to the
   // writer is safe.
-  alignas(SIMD_WIDTH) uint32_t nbits_a[SIMD_WIDTH / 4];
   MMSI(store)((MIVEC *)nbits_a, nbits01);
-
-  alignas(SIMD_WIDTH) uint64_t bits_a[SIMD_WIDTH / 4];
   MMSI(store)((MIVEC *)bits_a, bits0);
   MMSI(store)((MIVEC *)bits_a + 1, bits1);
+}
+
+static FORCE_INLINE void WriteBitsLong(MIVEC nbits, MIVEC bits_lo,
+                                       MIVEC bits_hi, size_t bytes_in_vec,
+                                       BitWriter *__restrict writer) {
+  alignas(SIMD_WIDTH) uint32_t nbits_a[SIMD_WIDTH / 4];
+  alignas(SIMD_WIDTH) uint64_t bits_a[SIMD_WIDTH / 4];
+  PackBitsLong(nbits, bits_lo, bits_hi, nbits_a, bits_a);
 
 #if FPNGE_AVX2
   constexpr uint8_t kPerm[] = {0, 1, 4, 5, 2, 3, 6, 7};
@@ -1039,10 +1031,9 @@ static FORCE_INLINE void WriteBitsLong(MIVEC nbits, MIVEC bits_lo,
   constexpr uint8_t kPerm[] = {0, 1, 2, 3};
 #endif
 
-  for (size_t ii = 0; ii < SIMD_WIDTH / 4; ii++) {
-    uint64_t bits = bits_a[kPerm[ii]];
-    auto count = nbits_a[ii];
-    writer->Write(count, bits);
+  const size_t nchunks = (bytes_in_vec + 3) >> 2;
+  for (size_t ii = 0; ii < nchunks; ii++) {
+    writer->Write(nbits_a[ii], bits_a[kPerm[ii]]);
   }
 }
 
@@ -1327,7 +1318,7 @@ EncodeOneRow(size_t bytes_per_line, const unsigned char *current_row_buf,
     MIVEC nbits, bits_lo, bits_hi;
     if (LookupHuffman<true>(bytes, bytes_in_vec, luts, nbits, bits_lo,
                             bits_hi)) {
-      WriteBitsLong(nbits, bits_lo, bits_hi, table.mid_nbits - 4, writer);
+      WriteBitsLong(nbits, bits_lo, bits_hi, bytes_in_vec, writer);
     } else {
       WriteBitsShort(nbits, bits_lo, writer);
     }
