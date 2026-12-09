@@ -1332,13 +1332,12 @@ EncodeOneRow(size_t bytes_per_line, const unsigned char *current_row_buf,
     bytes_since_flush += bytes_in_vec;
     auto bytes = pdata;
 
-    auto muls = MM(set_epi8)(
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
+    alignas(SIMD_WIDTH) static constexpr int8_t kAdlerMuls[SIMD_WIDTH] = {
 #if SIMD_WIDTH == 32
-        ,
-        17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32
+        32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17,
 #endif
-    );
+        16, 15, 14, 13, 12, 11, 10, 9,  8,  7,  6,  5,  4,  3,  2,  1};
+    auto muls = MMSI(load)((const MIVEC *)kAdlerMuls);
 
     if (bytes_in_vec < SIMD_WIDTH) {
       adler_accum_s2 = MM(add_epi32)(
@@ -1358,7 +1357,7 @@ EncodeOneRow(size_t bytes_per_line, const unsigned char *current_row_buf,
     adler_accum_s2 = MM(add_epi32)(
         adler_accum_s2, MM(madd_epi16)(bytesmuls, MM(set1_epi16)(1)));
 
-    if (bytes_since_flush >= 5500) {
+    if (bytes_since_flush >= 5552 - SIMD_WIDTH) {
       flush_adler();
     }
   };
