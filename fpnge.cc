@@ -191,6 +191,10 @@ struct HuffmanTable {
 
   alignas(16) uint8_t last16_nbits[16];
   alignas(16) uint8_t last16_bits[16];
+  alignas(16) uint8_t first16_saved_nbits[16];
+  alignas(16) uint8_t last16_saved_nbits_rev[16];
+
+  static constexpr uint8_t kMidNBits = 12;
 
   alignas(16) uint8_t mid_lowbits[16];
   uint8_t mid_nbits;
@@ -347,10 +351,13 @@ struct HuffmanTable {
     for (size_t i = 0; i < 16; i++) {
       first16_nbits[i] = nbits[i];
       last16_nbits[i] = nbits[240 + i];
+      first16_saved_nbits[i] = kMidNBits - nbits[i];
+      last16_saved_nbits_rev[i] = kMidNBits - nbits[255 - i];
     }
     mid_nbits = nbits[16];
+    assert(mid_nbits == kMidNBits);
     for (size_t i = 16; i < 240; i++) {
-      assert(nbits[i] == mid_nbits);
+      assert(nbits[i] == kMidNBits);
     }
     // Construct lz77 lookup tables.
     for (size_t i = 0; i < 29; i++) {
@@ -859,6 +866,27 @@ template <typename CB> static void ForAllRLESymbols(size_t length, CB &&cb) {
   }
 }
 
+template <bool is_partial>
+static FORCE_INLINE void
+AddSavedCost(MIVEC bytes, size_t bytes_in_vec, MIVEC first16_saved_v,
+             MIVEC last16_saved_rev_v, MIVEC &saved_direct,
+             size_t &non_rle_bytes) {
+  MIVEC maskv = is_partial ? MMSI(loadu)((MIVEC *)(kMaskVec - bytes_in_vec))
+                           : MMSI(setzero)();
+  auto idx_lo = MM(adds_epu8)(bytes, MM(set1_epi8)(0x70));
+  auto idx_hi =
+      MM(adds_epu8)(MMSI(xor)(bytes, MM(set1_epi8)(-1)), MM(set1_epi8)(0x70));
+  if (is_partial) {
+    idx_lo = MMSI(or)(idx_lo, maskv);
+    idx_hi = MMSI(or)(idx_hi, maskv);
+  }
+  auto saved = MMSI(or)(MM(shuffle_epi8)(first16_saved_v, idx_lo),
+                        MM(shuffle_epi8)(last16_saved_rev_v, idx_hi));
+  saved_direct =
+      MM(add_epi32)(saved_direct, MM(sad_epu8)(saved, MMSI(setzero)()));
+  non_rle_bytes += is_partial ? bytes_in_vec : SIMD_WIDTH;
+}
+
 template <size_t pred, bool store_pred>
 static void
 TryPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
@@ -866,42 +894,31 @@ TryPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
              const unsigned char *topleft_buf, unsigned char *predicted_data,
              const HuffmanTable &table, size_t &best_cost, uint8_t &predictor) {
   size_t cost_rle = 0;
-  MIVEC cost_direct = MMSI(setzero)();
-  auto cost_chunk_cb = [&](const MIVEC bytes,
-                           const size_t bytes_in_vec) FORCE_INLINE_LAMBDA {
-    auto data_for_lut = MMSI(and)(MM(set1_epi8)(0xF), bytes);
-    // get a mask of `bytes` that are between -16 and 15 inclusive
-    // (`-16 <= bytes <= 15` is equivalent to `bytes + 112 > 95`)
-    auto use_lowhi = MM(cmpgt_epi8)(MM(add_epi8)(bytes, MM(set1_epi8)(112)),
-                                    MM(set1_epi8)(95));
-
-    auto nbits_low16 = MM(shuffle_epi8)(
-        BCAST128(_mm_load_si128((__m128i *)table.first16_nbits)), data_for_lut);
-    auto nbits_hi16 = MM(shuffle_epi8)(
-        BCAST128(_mm_load_si128((__m128i *)table.last16_nbits)), data_for_lut);
-
-    auto nbits = MM(blendv_epi8)(nbits_low16, nbits_hi16, bytes);
-    nbits = MM(blendv_epi8)(MM(set1_epi8)(table.mid_nbits), nbits, use_lowhi);
-
-    auto nbits_discard =
-        MMSI(and)(nbits, MMSI(loadu)((MIVEC *)(kMaskVec - bytes_in_vec)));
-
-    cost_direct =
-        MM(add_epi32)(cost_direct, MM(sad_epu8)(nbits, nbits_discard));
+  size_t non_rle_bytes = 0;
+  MIVEC saved_direct = MMSI(setzero)();
+  const auto first16_saved_v =
+      BCAST128(_mm_load_si128((const __m128i *)table.first16_saved_nbits));
+  const auto last16_saved_rev_v =
+      BCAST128(_mm_load_si128((const __m128i *)table.last16_saved_nbits_rev));
+  auto cost_full_cb = [&](const MIVEC bytes) FORCE_INLINE_LAMBDA {
+    AddSavedCost<false>(bytes, SIMD_WIDTH, first16_saved_v, last16_saved_rev_v,
+                        saved_direct, non_rle_bytes);
   };
-  auto rle_cost_cb = [&](size_t run) {
+  auto cost_partial_cb = [&](const MIVEC bytes,
+                             const size_t bytes_in_vec) FORCE_INLINE_LAMBDA {
+    AddSavedCost<true>(bytes, bytes_in_vec, first16_saved_v, last16_saved_rev_v,
+                       saved_direct, non_rle_bytes);
+  };
+  auto rle_cost_cb = [&](size_t run) FORCE_INLINE_LAMBDA {
     cost_rle += table.first16_nbits[0];
     ForAllRLESymbols(run, [&](size_t len, size_t count) {
       cost_rle += (table.dist_nbits + table.lz77_length_nbits[len]) * count;
     });
   };
-  auto cost_full_cb = [&](const MIVEC bytes) FORCE_INLINE_LAMBDA {
-    cost_chunk_cb(bytes, SIMD_WIDTH);
-  };
   if (store_pred) {
     ProcessRow<pred>(
         bytes_per_line, current_row_buf, top_buf, left_buf, topleft_buf,
-        cost_full_cb, cost_chunk_cb,
+        cost_full_cb, cost_partial_cb,
         [=](const MIVEC pdata, size_t, size_t i) {
           MMSI(store)((MIVEC *)(predicted_data + i), pdata);
         },
@@ -909,10 +926,11 @@ TryPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
   } else {
     ProcessRow<pred>(
         bytes_per_line, current_row_buf, top_buf, left_buf, topleft_buf,
-        cost_full_cb, cost_chunk_cb, [](const MIVEC, size_t, size_t) {},
+        cost_full_cb, cost_partial_cb, [](const MIVEC, size_t, size_t) {},
         rle_cost_cb);
   }
-  size_t cost = cost_rle + hadd(cost_direct);
+  size_t cost = cost_rle + non_rle_bytes * HuffmanTable::kMidNBits -
+                hadd(saved_direct);
   if (cost < best_cost) {
     best_cost = cost;
     predictor = pred;
