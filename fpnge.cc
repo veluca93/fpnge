@@ -436,14 +436,14 @@ struct HuffmanTable {
 };
 
 struct BitWriter {
-  void Write(uint32_t count, uint64_t bits) {
+  FORCE_INLINE void Write(uint32_t count, uint64_t bits) {
     buffer |= bits << bits_in_buffer;
     bits_in_buffer += count;
-    memcpy(data + bytes_written, &buffer, 8);
-    size_t bytes_in_buffer = bits_in_buffer / 8;
+    memcpy(out, &buffer, 8);
+    size_t bytes_in_buffer = bits_in_buffer >> 3;
     bits_in_buffer &= 7;
     buffer >>= bytes_in_buffer * 8;
-    bytes_written += bytes_in_buffer;
+    out += bytes_in_buffer;
   }
 
   void ZeroPadToByte() {
@@ -454,13 +454,12 @@ struct BitWriter {
 
   void WriteBytes(const char *data, size_t count) {
     if (count > 0) {
-      memcpy(this->data + bytes_written, data, count);
-      bytes_written += count;
+      memcpy(out, data, count);
+      out += count;
     }
   }
 
-  unsigned char *data;
-  size_t bytes_written = 0;
+  unsigned char *out;
   size_t bits_in_buffer = 0;
   uint64_t buffer = 0;
 };
@@ -1020,7 +1019,7 @@ static FORCE_INLINE void PackBitsLong(MIVEC nbits, MIVEC bits_lo, MIVEC bits_hi,
 
 static FORCE_INLINE void WriteBitsLong(MIVEC nbits, MIVEC bits_lo,
                                        MIVEC bits_hi, size_t bytes_in_vec,
-                                       BitWriter *__restrict writer) {
+                                       BitWriter &writer) {
   alignas(SIMD_WIDTH) uint32_t nbits_a[SIMD_WIDTH / 4];
   alignas(SIMD_WIDTH) uint64_t bits_a[SIMD_WIDTH / 4];
   PackBitsLong(nbits, bits_lo, bits_hi, nbits_a, bits_a);
@@ -1033,7 +1032,7 @@ static FORCE_INLINE void WriteBitsLong(MIVEC nbits, MIVEC bits_lo,
 
   const size_t nchunks = (bytes_in_vec + 3) >> 2;
   for (size_t ii = 0; ii < nchunks; ii++) {
-    writer->Write(nbits_a[ii], bits_a[kPerm[ii]]);
+    writer.Write(nbits_a[ii], bits_a[kPerm[ii]]);
   }
 }
 
@@ -1095,19 +1094,19 @@ static FORCE_INLINE void PackBitsShort(MIVEC nbits, MIVEC bits,
 }
 
 static FORCE_INLINE void EmitShortChunk(uint32_t count, uint64_t bits64,
-                                        BitWriter *__restrict writer) {
-  if (count + writer->bits_in_buffer > 63) {
+                                        BitWriter &writer) {
+  if (count + writer.bits_in_buffer > 63) {
     // hope this case rarely occurs
-    writer->Write(16, bits64 & 0xffff);
+    writer.Write(16, bits64 & 0xffff);
     bits64 >>= 16;
     count -= 16;
   }
-  writer->Write(count, bits64);
+  writer.Write(count, bits64);
 }
 
 static FORCE_INLINE void WriteBitsShort(MIVEC nbits, MIVEC bits,
                                         size_t bytes_in_vec,
-                                        BitWriter *__restrict writer) {
+                                        BitWriter &writer) {
   alignas(SIMD_WIDTH) uint64_t nbits_a[SIMD_WIDTH / 8];
   alignas(SIMD_WIDTH) uint64_t bits_a[SIMD_WIDTH / 8];
   PackBitsShort(nbits, bits, nbits_a, bits_a);
@@ -1317,14 +1316,15 @@ EncodeOneRow(size_t bytes_per_line, const unsigned char *current_row_buf,
     bytes_since_flush = 0;
   };
 
+  BitWriter lw = *writer;
   EncodeLuts luts(table);
   auto encode_chunk_cb = [&](const MIVEC bytes, const size_t bytes_in_vec) {
     MIVEC nbits, bits_lo, bits_hi;
     if (LookupHuffman<true>(bytes, bytes_in_vec, luts, nbits, bits_lo,
                             bits_hi)) {
-      WriteBitsLong(nbits, bits_lo, bits_hi, bytes_in_vec, writer);
+      WriteBitsLong(nbits, bits_lo, bits_hi, bytes_in_vec, lw);
     } else {
-      WriteBitsShort(nbits, bits_lo, bytes_in_vec, writer);
+      WriteBitsShort(nbits, bits_lo, bytes_in_vec, lw);
     }
   };
 
@@ -1363,13 +1363,13 @@ EncodeOneRow(size_t bytes_per_line, const unsigned char *current_row_buf,
   };
 
   auto encode_rle_cb = [&](size_t run) {
-    writer->Write(table.first16_nbits[0], table.first16_bits[0]);
+    lw.Write(table.first16_nbits[0], table.first16_bits[0]);
     ForAllRLESymbols(run, [&](size_t len, size_t count) {
       uint32_t bits = (table.dist_bits << table.lz77_length_nbits[len]) |
                       table.lz77_length_bits[len];
       auto nbits = table.lz77_length_nbits[len] + table.dist_nbits;
       while (count--) {
-        writer->Write(nbits, bits);
+        lw.Write(nbits, bits);
       }
     });
   };
@@ -1390,6 +1390,7 @@ EncodeOneRow(size_t bytes_per_line, const unsigned char *current_row_buf,
   }
 
   flush_adler();
+  *writer = lw;
 }
 
 static void
@@ -1484,7 +1485,7 @@ static void WriteHeader(size_t width, size_t height, size_t bytes_per_channel,
   // Length
   writer->Write(32, 0x0d000000);
   assert(writer->bits_in_buffer == 0);
-  size_t crc_start = writer->bytes_written;
+  unsigned char *crc_start = writer->out;
   // IHDR
   writer->Write(32, 0x52444849);
   AppendBE32(width, writer);
@@ -1497,9 +1498,7 @@ static void WriteHeader(size_t width, size_t height, size_t bytes_per_channel,
   // Compression, filter and interlace methods.
   writer->Write(24, 0);
   assert(writer->bits_in_buffer == 0);
-  size_t crc_end = writer->bytes_written;
-  uint32_t crc =
-      Crc32().update_final(writer->data + crc_start, crc_end - crc_start);
+  uint32_t crc = Crc32().update_final(crc_start, writer->out - crc_start);
   AppendBE32(crc, writer);
 
   if (cicp_colorspace == FPNGE_CICP_PQ) {
@@ -1510,15 +1509,13 @@ static void WriteHeader(size_t width, size_t height, size_t bytes_per_channel,
   }
   for (int i = 0; i < num_additional_chunks; i++) {
     AppendBE32(additional_chunks[i].data_size, writer);
-    size_t crc_start = writer->bytes_written;
+    unsigned char *crc_start = writer->out;
     uint32_t name = 0;
     memcpy(&name, additional_chunks[i].name, 4);
     writer->Write(32, name);
     writer->WriteBytes(additional_chunks[i].data,
                        additional_chunks[i].data_size);
-    size_t crc_end = writer->bytes_written;
-    uint32_t crc =
-        Crc32().update_final(writer->data + crc_start, crc_end - crc_start);
+    uint32_t crc = Crc32().update_final(crc_start, writer->out - crc_start);
     AppendBE32(crc, writer);
   }
 }
@@ -1691,17 +1688,18 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
   assert(options->predictor >= 0 && options->predictor <= FPNGE_PREDICTOR_BEST);
   assert(options->huffman_sample >= 0 && options->huffman_sample <= 127);
 
+  unsigned char *out_start = static_cast<unsigned char *>(output);
   BitWriter writer;
-  writer.data = static_cast<unsigned char *>(output);
+  writer.out = out_start;
 
   WriteHeader(width, height, bytes_per_channel, num_channels,
               options->cicp_colorspace, options->additional_chunks,
               options->num_additional_chunks, &writer);
 
   assert(writer.bits_in_buffer == 0);
-  size_t chunk_length_pos = writer.bytes_written;
-  writer.bytes_written += 4; // Skip space for length.
-  size_t crc_pos = writer.bytes_written;
+  unsigned char *chunk_length_pos = writer.out;
+  writer.out += 4; // Skip space for length.
+  unsigned char *crc_pos = writer.out;
   writer.Write(32, 0x54414449); // IDAT
   // Deflate header
   writer.Write(8, 8);  // deflate with smallest window
@@ -1768,8 +1766,7 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
                  topleft_buf, aligned_pdata_ptr, huffman_table, s1, s2, &writer,
                  options);
 
-    crc_pos +=
-        crc.update(writer.data + crc_pos, writer.bytes_written - crc_pos);
+    crc_pos += crc.update(crc_pos, writer.out - crc_pos);
   }
 
   // EOB
@@ -1782,14 +1779,13 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
   uint32_t adler32 = (s2 << 16) | s1;
   AppendBE32(adler32, &writer);
 
-  size_t data_len = writer.bytes_written - chunk_length_pos - 8;
-  writer.data[chunk_length_pos + 0] = data_len >> 24;
-  writer.data[chunk_length_pos + 1] = (data_len >> 16) & 0xFF;
-  writer.data[chunk_length_pos + 2] = (data_len >> 8) & 0xFF;
-  writer.data[chunk_length_pos + 3] = data_len & 0xFF;
+  size_t data_len = static_cast<size_t>(writer.out - chunk_length_pos - 8);
+  chunk_length_pos[0] = data_len >> 24;
+  chunk_length_pos[1] = (data_len >> 16) & 0xFF;
+  chunk_length_pos[2] = (data_len >> 8) & 0xFF;
+  chunk_length_pos[3] = data_len & 0xFF;
 
-  auto final_crc =
-      crc.update_final(writer.data + crc_pos, writer.bytes_written - crc_pos);
+  auto final_crc = crc.update_final(crc_pos, writer.out - crc_pos);
   AppendBE32(final_crc, &writer);
 
   // IEND
@@ -1797,7 +1793,7 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
   writer.Write(32, 0x444e4549);
   writer.Write(32, 0x826042ae);
 
-  return writer.bytes_written;
+  return static_cast<size_t>(writer.out - out_start);
 }
 
 #undef MM
