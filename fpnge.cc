@@ -739,12 +739,13 @@ alignas(SIMD_WIDTH) constexpr int32_t _kMaskVec[] = {0,  0,  0,  0,
 static const uint8_t *kMaskVec =
     reinterpret_cast<const uint8_t *>(_kMaskVec) + SIMD_WIDTH;
 
-template <size_t predictor, typename CB, typename CB_ADL, typename CB_RLE>
-static void
+template <size_t predictor, typename CB_FULL, typename CB_PARTIAL,
+          typename CB_ADL, typename CB_RLE>
+static FORCE_INLINE void
 ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
            const unsigned char *top_buf, const unsigned char *left_buf,
-           const unsigned char *topleft_buf, CB &&cb, CB_ADL &&cb_adl,
-           CB_RLE &&cb_rle) {
+           const unsigned char *topleft_buf, CB_FULL &&cb_full,
+           CB_PARTIAL &&cb_partial, CB_ADL &&cb_adl, CB_RLE &&cb_rle) {
   size_t run = 0;
   size_t i = 0;
   for (; i + SIMD_WIDTH <= bytes_per_line; i += SIMD_WIDTH) {
@@ -758,12 +759,12 @@ ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
     } else if ((pdatais0 & 0xFFFFu) == 0xFFFFu) {
       cb_rle(run + 16);
       run = 0;
-      cb(ZEXT128(_mm256_extracti128_si256(pdata, 1)), 16);
+      cb_partial(ZEXT128(_mm256_extracti128_si256(pdata, 1)), 16);
     } else if ((pdatais0 >> 16) == 0xFFFFu) {
       if (run != 0) {
         cb_rle(run);
       }
-      cb(pdata, 16);
+      cb_partial(pdata, 16);
       run = 16;
 #endif
     } else {
@@ -771,7 +772,7 @@ ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
         cb_rle(run);
         run = 0;
       }
-      cb(pdata, SIMD_WIDTH);
+      cb_full(pdata);
     }
     cb_adl(pdata, SIMD_WIDTH, i);
   }
@@ -792,10 +793,11 @@ ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
           run = 0;
         }
 #if FPNGE_AVX2
-        cb(off == 0 ? pdata : ZEXT128(_mm256_extracti128_si256(pdata, 1)),
-           len);
+        cb_partial(off == 0 ? pdata
+                            : ZEXT128(_mm256_extracti128_si256(pdata, 1)),
+                   len);
 #else
-        cb(pdata, len);
+        cb_partial(pdata, len);
 #endif
       }
     }
@@ -806,28 +808,30 @@ ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
   }
 }
 
-template <typename CB, typename CB_ADL, typename CB_RLE>
+template <typename CB_FULL, typename CB_PARTIAL, typename CB_ADL,
+          typename CB_RLE>
 static void
 ProcessRow(uint8_t predictor, size_t bytes_per_line,
            const unsigned char *current_row_buf, const unsigned char *top_buf,
            const unsigned char *left_buf, const unsigned char *topleft_buf,
-           CB &&cb, CB_ADL &&cb_adl, CB_RLE &&cb_rle) {
+           CB_FULL &&cb_full, CB_PARTIAL &&cb_partial, CB_ADL &&cb_adl,
+           CB_RLE &&cb_rle) {
   if (predictor == 1) {
     ProcessRow<1>(bytes_per_line, current_row_buf, top_buf, left_buf,
-                  topleft_buf, cb, cb_adl, cb_rle);
+                  topleft_buf, cb_full, cb_partial, cb_adl, cb_rle);
   } else if (predictor == 2) {
     ProcessRow<2>(bytes_per_line, current_row_buf, top_buf, left_buf,
-                  topleft_buf, cb, cb_adl, cb_rle);
+                  topleft_buf, cb_full, cb_partial, cb_adl, cb_rle);
   } else if (predictor == 3) {
     ProcessRow<3>(bytes_per_line, current_row_buf, top_buf, left_buf,
-                  topleft_buf, cb, cb_adl, cb_rle);
+                  topleft_buf, cb_full, cb_partial, cb_adl, cb_rle);
   } else if (predictor == 4) {
     ProcessRow<4>(bytes_per_line, current_row_buf, top_buf, left_buf,
-                  topleft_buf, cb, cb_adl, cb_rle);
+                  topleft_buf, cb_full, cb_partial, cb_adl, cb_rle);
   } else {
     assert(predictor == 0);
     ProcessRow<0>(bytes_per_line, current_row_buf, top_buf, left_buf,
-                  topleft_buf, cb, cb_adl, cb_rle);
+                  topleft_buf, cb_full, cb_partial, cb_adl, cb_rle);
   }
 }
 
@@ -891,10 +895,13 @@ TryPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
       cost_rle += (table.dist_nbits + table.lz77_length_nbits[len]) * count;
     });
   };
+  auto cost_full_cb = [&](const MIVEC bytes) FORCE_INLINE_LAMBDA {
+    cost_chunk_cb(bytes, SIMD_WIDTH);
+  };
   if (store_pred) {
     ProcessRow<pred>(
         bytes_per_line, current_row_buf, top_buf, left_buf, topleft_buf,
-        cost_chunk_cb,
+        cost_full_cb, cost_chunk_cb,
         [=](const MIVEC pdata, size_t, size_t i) {
           MMSI(store)((MIVEC *)(predicted_data + i), pdata);
         },
@@ -902,7 +909,8 @@ TryPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
   } else {
     ProcessRow<pred>(
         bytes_per_line, current_row_buf, top_buf, left_buf, topleft_buf,
-        cost_chunk_cb, [](const MIVEC, size_t, size_t) {}, rle_cost_cb);
+        cost_full_cb, cost_chunk_cb, [](const MIVEC, size_t, size_t) {},
+        rle_cost_cb);
   }
   size_t cost = cost_rle + hadd(cost_direct);
   if (cost < best_cost) {
@@ -1333,13 +1341,19 @@ EncodeOneRow(size_t bytes_per_line, const unsigned char *current_row_buf,
     });
   };
 
+  auto encode_full_cb = [&](const MIVEC pdata) FORCE_INLINE_LAMBDA {
+    encode_chunk_cb(pdata, SIMD_WIDTH);
+  };
+
   if (options->predictor > 4 && predictor == 4) {
     // re-use Paeth data
     ProcessRow<0>(bytes_per_line, paeth_data, nullptr, nullptr, nullptr,
-                  encode_chunk_cb, adler_chunk_cb, encode_rle_cb);
+                  encode_full_cb, encode_chunk_cb, adler_chunk_cb,
+                  encode_rle_cb);
   } else {
     ProcessRow(predictor, bytes_per_line, current_row_buf, top_buf, left_buf,
-               topleft_buf, encode_chunk_cb, adler_chunk_cb, encode_rle_cb);
+               topleft_buf, encode_full_cb, encode_chunk_cb, adler_chunk_cb,
+               encode_rle_cb);
   }
 
   flush_adler();
@@ -1390,6 +1404,10 @@ CollectSymbolCounts(size_t bytes_per_line, const unsigned char *current_row_buf,
     });
   };
 
+  auto encode_full_cb = [&](const MIVEC pdata) FORCE_INLINE_LAMBDA {
+    encode_chunk_cb(pdata, SIMD_WIDTH);
+  };
+
   if (options->predictor == FPNGE_PREDICTOR_APPROX) {
     // filter selection here seems to be slightly more effective when using the
     // approximate selector; more investigation is probably warranted
@@ -1399,15 +1417,18 @@ CollectSymbolCounts(size_t bytes_per_line, const unsigned char *current_row_buf,
                         topleft_buf, paeth_data, dummy_table, options);
     if (predictor == 4) {
       ProcessRow<0>(bytes_per_line, paeth_data, nullptr, nullptr, nullptr,
-                    encode_chunk_cb, adler_chunk_cb, encode_rle_cb);
+                    encode_full_cb, encode_chunk_cb, adler_chunk_cb,
+                    encode_rle_cb);
     } else {
       ProcessRow(predictor, bytes_per_line, current_row_buf, top_buf, left_buf,
-                 topleft_buf, encode_chunk_cb, adler_chunk_cb, encode_rle_cb);
+                 topleft_buf, encode_full_cb, encode_chunk_cb, adler_chunk_cb,
+                 encode_rle_cb);
     }
   } else {
     uint8_t predictor = options->predictor > 4 ? 4 : options->predictor;
     ProcessRow(predictor, bytes_per_line, current_row_buf, top_buf, left_buf,
-               topleft_buf, encode_chunk_cb, adler_chunk_cb, encode_rle_cb);
+               topleft_buf, encode_full_cb, encode_chunk_cb, adler_chunk_cb,
+               encode_rle_cb);
   }
 }
 
