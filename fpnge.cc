@@ -189,8 +189,8 @@ struct HuffmanTable {
   alignas(16) uint8_t first16_nbits[16];
   alignas(16) uint8_t first16_bits[16];
 
-  alignas(16) uint8_t last16_nbits[16];
-  alignas(16) uint8_t last16_bits[16];
+  alignas(16) uint8_t last16_nbits_rev[16];
+  alignas(16) uint8_t last16_bits_rev[16];
   alignas(16) uint8_t first16_saved_nbits[16];
   alignas(16) uint8_t last16_saved_nbits_rev[16];
 
@@ -350,7 +350,7 @@ struct HuffmanTable {
   void FillNBits() {
     for (size_t i = 0; i < 16; i++) {
       first16_nbits[i] = nbits[i];
-      last16_nbits[i] = nbits[240 + i];
+      last16_nbits_rev[i] = nbits[255 - i];
       first16_saved_nbits[i] = kMidNBits - nbits[i];
       last16_saved_nbits_rev[i] = kMidNBits - nbits[255 - i];
     }
@@ -382,7 +382,7 @@ struct HuffmanTable {
     ComputeCanonicalCode(nbits, bits);
     for (size_t i = 0; i < 16; i++) {
       first16_bits[i] = bits[i];
-      last16_bits[i] = bits[240 + i];
+      last16_bits_rev[i] = bits[255 - i];
     }
     mid_lowbits[0] = mid_lowbits[15] = 0;
     for (size_t i = 16; i < 240; i += 16) {
@@ -1229,6 +1229,64 @@ SelectPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
   return predictor;
 }
 
+struct EncodeLuts {
+  MIVEC first16_nbits, last16_nbits_rev;
+  MIVEC first16_bits, last16_bits_rev;
+  MIVEC mid_lowbits, bitrev;
+
+  explicit FORCE_INLINE EncodeLuts(const HuffmanTable &table)
+      : first16_nbits(
+            BCAST128(_mm_load_si128((const __m128i *)table.first16_nbits))),
+        last16_nbits_rev(
+            BCAST128(_mm_load_si128((const __m128i *)table.last16_nbits_rev))),
+        first16_bits(
+            BCAST128(_mm_load_si128((const __m128i *)table.first16_bits))),
+        last16_bits_rev(
+            BCAST128(_mm_load_si128((const __m128i *)table.last16_bits_rev))),
+        mid_lowbits(
+            BCAST128(_mm_load_si128((const __m128i *)table.mid_lowbits))),
+        bitrev(BCAST128(
+            _mm_load_si128((const __m128i *)kBitReverseNibbleLookup))) {}
+};
+
+template <bool is_partial>
+static FORCE_INLINE bool LookupHuffman(MIVEC bytes, size_t bytes_in_vec,
+                                       const EncodeLuts &luts, MIVEC &nbits,
+                                       MIVEC &bits_lo, MIVEC &bits_hi) {
+  MIVEC maskv = is_partial ? MMSI(loadu)((MIVEC *)(kMaskVec - bytes_in_vec))
+                           : MMSI(setzero)();
+  auto idx_lo = MM(adds_epu8)(bytes, MM(set1_epi8)(0x70));
+  auto idx_hi =
+      MM(adds_epu8)(MMSI(xor)(bytes, MM(set1_epi8)(-1)), MM(set1_epi8)(0x70));
+  if (is_partial) {
+    idx_lo = MMSI(or)(idx_lo, maskv);
+    idx_hi = MMSI(or)(idx_hi, maskv);
+  }
+
+  nbits = MMSI(or)(MM(shuffle_epi8)(luts.first16_nbits, idx_lo),
+                   MM(shuffle_epi8)(luts.last16_nbits_rev, idx_hi));
+  bits_lo = MMSI(or)(MM(shuffle_epi8)(luts.first16_bits, idx_lo),
+                     MM(shuffle_epi8)(luts.last16_bits_rev, idx_hi));
+  auto is_mid = MMSI(and)(idx_lo, idx_hi);
+  if (is_partial) {
+    is_mid = MMSI(andnot)(maskv, is_mid);
+  }
+  if (MM(movemask_epi8)(is_mid) != 0) {
+    auto not_mid_bit7 = MMSI(andnot)(is_mid, MM(set1_epi8)(-128));
+    auto idx_mid_lo = MMSI(or)(
+        MMSI(and)(MM(srli_epi16)(bytes, 4), MM(set1_epi8)(0x0F)), not_mid_bit7);
+    auto idx_mid_hi =
+        MMSI(or)(MMSI(and)(bytes, MM(set1_epi8)(0x0F)), not_mid_bit7);
+
+    bits_lo = MMSI(or)(bits_lo, MM(shuffle_epi8)(luts.mid_lowbits, idx_mid_lo));
+    bits_hi = MM(shuffle_epi8)(luts.bitrev, idx_mid_hi);
+    nbits = MM(blendv_epi8)(nbits, MM(set1_epi8)(HuffmanTable::kMidNBits),
+                            is_mid);
+    return true;
+  }
+  return false;
+}
+
 static void
 EncodeOneRow(size_t bytes_per_line, const unsigned char *current_row_buf,
              const unsigned char *top_buf, const unsigned char *left_buf,
@@ -1264,50 +1322,13 @@ EncodeOneRow(size_t bytes_per_line, const unsigned char *current_row_buf,
     bytes_since_flush = 0;
   };
 
+  EncodeLuts luts(table);
   auto encode_chunk_cb = [&](const MIVEC bytes, const size_t bytes_in_vec) {
-    auto maskv = MMSI(loadu)((MIVEC *)(kMaskVec - bytes_in_vec));
-
-    auto data_for_lut = MMSI(and)(MM(set1_epi8)(0xF), bytes);
-    data_for_lut = MMSI(or)(data_for_lut, maskv);
-    // get a mask of `bytes` that are between -16 and 15 inclusive
-    // (`-16 <= bytes <= 15` is equivalent to `bytes + 112 > 95`)
-    auto use_lowhi = MM(cmpgt_epi8)(MM(add_epi8)(bytes, MM(set1_epi8)(112)),
-                                    MM(set1_epi8)(95));
-
-    auto nbits_low16 = MM(shuffle_epi8)(
-        BCAST128(_mm_load_si128((__m128i *)table.first16_nbits)), data_for_lut);
-    auto nbits_hi16 = MM(shuffle_epi8)(
-        BCAST128(_mm_load_si128((__m128i *)table.last16_nbits)), data_for_lut);
-    auto nbits = MM(blendv_epi8)(nbits_low16, nbits_hi16, bytes);
-
-    auto bits_low16 = MM(shuffle_epi8)(
-        BCAST128(_mm_load_si128((__m128i *)table.first16_bits)), data_for_lut);
-    auto bits_hi16 = MM(shuffle_epi8)(
-        BCAST128(_mm_load_si128((__m128i *)table.last16_bits)), data_for_lut);
-    auto bits_lo = MM(blendv_epi8)(bits_low16, bits_hi16, bytes);
-
-    if (MM(movemask_epi8)(use_lowhi) ^ SIMD_MASK) {
-      auto data_for_midlut =
-          MMSI(and)(MM(set1_epi8)(0xF), MM(srai_epi16)(bytes, 4));
-
-      auto bits_mid_lo = MM(shuffle_epi8)(
-          BCAST128(_mm_load_si128((__m128i *)table.mid_lowbits)),
-          data_for_midlut);
-
-      auto bits_hi = MM(shuffle_epi8)(
-          BCAST128(_mm_load_si128((__m128i *)kBitReverseNibbleLookup)),
-          data_for_lut);
-
-      use_lowhi = MMSI(or)(use_lowhi, maskv);
-      nbits = MM(blendv_epi8)(MM(set1_epi8)(table.mid_nbits), nbits, use_lowhi);
-      bits_lo = MM(blendv_epi8)(bits_mid_lo, bits_lo, use_lowhi);
-
-      bits_hi = MMSI(andnot)(use_lowhi, bits_hi);
-
+    MIVEC nbits, bits_lo, bits_hi;
+    if (LookupHuffman<true>(bytes, bytes_in_vec, luts, nbits, bits_lo,
+                            bits_hi)) {
       WriteBitsLong(nbits, bits_lo, bits_hi, table.mid_nbits - 4, writer);
     } else {
-      // since mid (symbols 16-239) is not present, we can take some shortcuts
-      // this is expected to occur frequently if compression is effective
       WriteBitsShort(nbits, bits_lo, writer);
     }
   };
