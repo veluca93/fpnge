@@ -336,14 +336,16 @@ template <size_t W> struct Simd;
   static FORCE_INLINE Mask active_mask(size_t n) {                             \
     return static_cast<Mask>(static_cast<MASK>(~0ULL) >> ((WIDTH) - n));       \
   }                                                                            \
-  static FORCE_INLINE Vec maskz_shuffle_epi8(Mask k, Vec a, Vec b) {           \
-    return PFX##_maskz_shuffle_epi8(k, a, b);                                  \
-  }                                                                            \
-  static FORCE_INLINE Vec mask_shuffle_epi8(Vec src, Mask k, Vec a, Vec b) {   \
-    return PFX##_mask_shuffle_epi8(src, k, a, b);                              \
-  }                                                                            \
   static FORCE_INLINE Vec mask_mov_epi8(Vec src, Mask k, Vec a) {              \
     return PFX##_mask_mov_epi8(src, k, a);                                     \
+  }                                                                            \
+  /* Use mask_mov_epi8 + shuffle_epi8 (folds to masked vpshufb) to avoid   */  \
+  /* Clang 21 avx512vlbwintrin.h no-evex512 inline errors in _mm_mask_*_epi8.*/ \
+  static FORCE_INLINE Vec maskz_shuffle_epi8(Mask k, Vec a, Vec b) {           \
+    return mask_mov_epi8(setzero(), k, shuffle_epi8(a, b));                    \
+  }                                                                            \
+  static FORCE_INLINE Vec mask_shuffle_epi8(Vec src, Mask k, Vec a, Vec b) {   \
+    return mask_mov_epi8(src, k, shuffle_epi8(a, b));                          \
   }                                                                            \
   static FORCE_INLINE Mask movepi8_mask(Vec a) {                               \
     return PFX##_movepi8_mask(a);                                              \
