@@ -64,8 +64,10 @@
 namespace {
 namespace sse41 {
 #define FPNGE_AVX2 0
+#define FPNGE_AVX512 0
 #include "fpnge.cc"
 #undef FPNGE_AVX2
+#undef FPNGE_AVX512
 } // namespace sse41
 
 #ifdef __clang__
@@ -80,9 +82,11 @@ namespace sse41 {
 namespace avx2 {
 #define FPNGE_AVX2 1
 #define FPNGE_PCLMUL 1
+#define FPNGE_AVX512 0
 #include "fpnge.cc"
 #undef FPNGE_AVX2
 #undef FPNGE_PCLMUL
+#undef FPNGE_AVX512
 } // namespace avx2
 #ifdef __clang__
 #pragma clang attribute pop
@@ -119,13 +123,36 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
 #else
 #define FPNGE_AVX2 0
 #endif
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) &&  \
+    defined(__AVX2__)
+#define FPNGE_AVX512 1
+#else
+#define FPNGE_AVX512 0
+#endif
 #endif // FPNGE_ENABLE_DYNAMIC_DISPATCH
 
 #endif // !FPNGE_SELF_INCLUDE
 
 #if defined(FPNGE_SELF_INCLUDE) || !FPNGE_ENABLE_DYNAMIC_DISPATCH
 
-#if FPNGE_AVX2
+#if FPNGE_AVX512
+#define MM(f) _mm512_##f
+#define MMSI(f) _mm512_##f##_si512
+#define SET1_EPI64(x) _mm512_set1_epi64(x)
+#define MIVEC __m512i
+#define BCAST128 _mm512_broadcast_i32x4
+#if (defined(__clang__) && __clang_major__ >= 5 &&                             \
+     (!defined(__APPLE__) || __clang_major__ >= 7)) ||                         \
+    (defined(__GNUC__) && __GNUC__ >= 10) ||                                   \
+    (defined(_MSC_VER) && _MSC_VER >= 1910)
+#define ZEXT128(v) _mm512_zextsi128_si512(v)
+#else
+#define ZEXT128(v) _mm512_inserti32x4(_mm512_setzero_si512(), (v), 0)
+#endif
+#define INT2VEC(v) ZEXT128(_mm_cvtsi32_si128(v))
+#define SIMD_WIDTH 64
+#define SIMD_MASK 0xffffffffffffffffULL
+#elif FPNGE_AVX2
 #define MM(f) _mm256_##f
 #define MMSI(f) _mm256_##f##_si256
 #define SET1_EPI64(x) _mm256_set1_epi64x(x)
@@ -497,7 +524,7 @@ class Crc32 {
   __m128i x0, x1, x2, x3;
 
   static inline __m128i double_xor(__m128i a, __m128i b, __m128i c) {
-#ifdef __AVX512VL__
+#if FPNGE_AVX512 || defined(__AVX512VL__)
     return _mm_ternarylogic_epi32(a, b, c, 0x96);
 #else
     return _mm_xor_si128(_mm_xor_si128(a, b), c);
@@ -591,7 +618,7 @@ public:
 
     x0 = _mm_slli_si128(x1, 4);
     x0 = _mm_clmulepi64_si128(x0, k5k4, 0x10);
-#ifdef __AVX512VL__
+#if FPNGE_AVX512 || defined(__AVX512VL__)
     x0 = _mm_ternarylogic_epi32(x0, x1, _mm_set_epi32(0, -1, -1, 0), 0x28);
 #else
     x1 = _mm_and_si128(x1, _mm_set_epi32(0, -1, -1, 0));
@@ -600,7 +627,7 @@ public:
 
     x1 = _mm_clmulepi64_si128(x0, poly, 0);
     x1 = _mm_clmulepi64_si128(x1, poly, 0x10);
-#ifdef __AVX512VL__
+#if FPNGE_AVX512 || defined(__AVX512VL__)
     x1 = _mm_ternarylogic_epi32(x1, x0, x0, 0xC3); // NOT(XOR(x1, x0))
 #else
     x0 = _mm_xor_si128(x0, _mm_set_epi32(0, -1, -1, 0));
@@ -684,11 +711,16 @@ static void UpdateAdler32(uint32_t &s1, uint32_t &s2, uint8_t byte) {
 }
 
 static uint32_t hadd(MIVEC v) {
+#if FPNGE_AVX512
+  auto sum256 = _mm256_add_epi32(_mm512_castsi512_si256(v),
+                                 _mm512_extracti64x4_epi64(v, 1));
+  auto sum = _mm_add_epi32(_mm256_castsi256_si128(sum256),
+                           _mm256_extracti128_si256(sum256, 1));
+#elif FPNGE_AVX2
   auto sum =
-#if FPNGE_AVX2
       _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
 #else
-      v;
+  auto sum = v;
 #endif
   sum = _mm_add_epi32(sum, _mm_srli_si128(sum, 8));
   sum = _mm_add_epi32(sum, _mm_srli_si128(sum, 4));
@@ -726,6 +758,13 @@ static FORCE_INLINE MIVEC PredictVec(const unsigned char *current_buf,
     auto pa = MM(subs_epu8)(b, c);
     auto pb = MM(subs_epu8)(c, a);
 
+#if FPNGE_AVX512
+    auto d_ba = MM(subs_epu8)(pb, pa);
+    auto d_ab = MM(subs_epu8)(pa, pb);
+    auto use_a = MM(cmple_epu8_mask)(pa, d_ba);
+    auto use_b = MM(cmple_epu8_mask)(pb, d_ab);
+    auto pred = MM(mask_mov_epi8)(MM(mask_mov_epi8)(c, use_b, b), use_a, a);
+#else
     auto min_pab = MM(min_epu8)(pa, pb);
     auto pc = MM(sub_epi8)(MM(max_epu8)(pa, pb), min_pab);
 
@@ -734,28 +773,56 @@ static FORCE_INLINE MIVEC PredictVec(const unsigned char *current_buf,
     auto use_b = MM(cmpeq_epi8)(min_pabc, pb);
 
     auto pred = MM(blendv_epi8)(MM(blendv_epi8)(c, b, use_b), a, use_a);
+#endif
     return MM(sub_epi8)(data, pred);
   }
 }
 
 alignas(SIMD_WIDTH) constexpr int32_t _kMaskVec[] = {0,  0,  0,  0,
-#if SIMD_WIDTH == 32
+#if SIMD_WIDTH >= 32
                                                      0,  0,  0,  0,
+#endif
+#if SIMD_WIDTH == 64
+                                                     0,  0,  0,  0,
+                                                     0,  0,  0,  0,
+                                                     -1, -1, -1, -1,
+                                                     -1, -1, -1, -1,
+#endif
+#if SIMD_WIDTH >= 32
                                                      -1, -1, -1, -1,
 #endif
                                                      -1, -1, -1, -1};
 static const uint8_t *kMaskVec =
     reinterpret_cast<const uint8_t *>(_kMaskVec) + SIMD_WIDTH;
 
+#if SIMD_WIDTH == 64
+using LaneMask = uint64_t;
+#else
 using LaneMask = uint32_t;
+#endif
 
 static FORCE_INLINE LaneMask NonZeroMask(MIVEC v) {
+#if SIMD_WIDTH == 64
+  return ~uint64_t(_mm512_cmpeq_epi8_mask(v, _mm512_setzero_si512()));
+#else
   uint32_t pdatais0 = MM(movemask_epi8)(MM(cmpeq_epi8)(v, MMSI(setzero)()));
   return uint32_t(SIMD_MASK) & ~pdatais0;
+#endif
 }
 
 static FORCE_INLINE __m128i Extract128(MIVEC v, size_t lane) {
-#if SIMD_WIDTH == 32
+#if SIMD_WIDTH == 64
+  switch (lane) {
+  case 0:
+    return _mm512_castsi512_si128(v);
+  case 1:
+    return _mm512_extracti32x4_epi32(v, 1);
+  case 2:
+    return _mm512_extracti32x4_epi32(v, 2);
+  default:
+    return _mm512_extracti32x4_epi32(v, 3);
+  }
+#elif SIMD_WIDTH == 32
   return lane == 0 ? _mm256_castsi256_si128(v)
                    : _mm256_extracti128_si256(v, 1);
 #else
@@ -773,7 +840,9 @@ ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
            CB_PARTIAL &&cb_partial, CB_ADL &&cb_adl, CB_RLE &&cb_rle,
            CB_MIXED &&cb_mixed) {
   constexpr LaneMask kLaneLo =
-      SIMD_WIDTH == 32 ? LaneMask(0x00010001u) : LaneMask(0x0001u);
+      SIMD_WIDTH == 64 ? LaneMask(0x0001000100010001ULL)
+                       : (SIMD_WIDTH == 32 ? LaneMask(0x00010001u)
+                                           : LaneMask(0x0001u));
   constexpr LaneMask kLaneHi = kLaneLo << 15;
   size_t run = 0;
   size_t i = 0;
@@ -842,6 +911,18 @@ ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
           cb_partial(pdata, 16);
           run = 16;
         }
+#elif SIMD_WIDTH == 64
+        for (size_t lane = 0; lane < 4; ++lane) {
+          if (uint16_t(nz >> (lane * 16)) == 0) {
+            run += 16;
+          } else {
+            if (run != 0) {
+              cb_rle(run);
+              run = 0;
+            }
+            cb_partial(ZEXT128(Extract128(pdata, lane)), 16);
+          }
+        }
 #else
         (void)pdata;
         (void)nz;
@@ -907,17 +988,30 @@ static FORCE_INLINE void
 AddSavedCost(MIVEC bytes, size_t bytes_in_vec, MIVEC first16_saved_v,
              MIVEC last16_saved_rev_v, MIVEC &saved_direct,
              size_t &non_rle_bytes) {
-  MIVEC maskv = is_partial ? MMSI(loadu)((MIVEC *)(kMaskVec - bytes_in_vec))
-                           : MMSI(setzero)();
   auto idx_lo = MM(adds_epu8)(bytes, MM(set1_epi8)(0x70));
   auto idx_hi =
       MM(adds_epu8)(MMSI(xor)(bytes, MM(set1_epi8)(-1)), MM(set1_epi8)(0x70));
+#if FPNGE_AVX512
+  MIVEC saved;
   if (is_partial) {
+    assert(bytes_in_vec >= 1 && bytes_in_vec <= SIMD_WIDTH);
+    __mmask64 active_mask = ~0ULL >> (64 - bytes_in_vec);
+    saved = _mm512_or_si512(
+        _mm512_maskz_shuffle_epi8(active_mask, first16_saved_v, idx_lo),
+        _mm512_maskz_shuffle_epi8(active_mask, last16_saved_rev_v, idx_hi));
+  } else {
+    saved = _mm512_or_si512(_mm512_shuffle_epi8(first16_saved_v, idx_lo),
+                            _mm512_shuffle_epi8(last16_saved_rev_v, idx_hi));
+  }
+#else
+  if (is_partial) {
+    MIVEC maskv = MMSI(loadu)((MIVEC *)(kMaskVec - bytes_in_vec));
     idx_lo = MMSI(or)(idx_lo, maskv);
     idx_hi = MMSI(or)(idx_hi, maskv);
   }
   auto saved = MMSI(or)(MM(shuffle_epi8)(first16_saved_v, idx_lo),
                         MM(shuffle_epi8)(last16_saved_rev_v, idx_hi));
+#endif
   saved_direct =
       MM(add_epi32)(saved_direct, MM(sad_epu8)(saved, MMSI(setzero)()));
   non_rle_bytes += is_partial ? bytes_in_vec : SIMD_WIDTH;
@@ -1035,7 +1129,107 @@ template <> struct Simd<SIMD_WIDTH> {
     return MM(srlv_epi64)(a, b);
   }
 #endif
+#if FPNGE_AVX512
+  using Mask = __mmask64;
+  static constexpr Mask kAllMask = ~0ULL;
+  static FORCE_INLINE Mask active_mask(size_t n) { return ~0ULL >> (64 - n); }
+  static FORCE_INLINE Vec maskz_shuffle_epi8(Mask k, Vec a, Vec b) {
+    return _mm512_maskz_shuffle_epi8(k, a, b);
+  }
+  static FORCE_INLINE Vec mask_shuffle_epi8(Vec src, Mask k, Vec a, Vec b) {
+    return _mm512_mask_shuffle_epi8(src, k, a, b);
+  }
+  static FORCE_INLINE Vec mask_mov_epi8(Vec src, Mask k, Vec a) {
+    return _mm512_mask_mov_epi8(src, k, a);
+  }
+  static FORCE_INLINE Mask movepi8_mask(Vec a) {
+    return _mm512_movepi8_mask(a);
+  }
+#endif
 };
+
+#if SIMD_WIDTH == 64
+template <> struct Simd<16> {
+  using Vec = __m128i;
+  using Mask = __mmask16;
+  static constexpr Mask kAllMask = 0xFFFFu;
+  static FORCE_INLINE Mask active_mask(size_t n) {
+    return static_cast<__mmask16>(0xFFFFu >> (16 - n));
+  }
+  static FORCE_INLINE Vec setzero() { return _mm_setzero_si128(); }
+  static FORCE_INLINE Vec set1_epi8(char v) { return _mm_set1_epi8(v); }
+  static FORCE_INLINE Vec set1_epi16(short v) { return _mm_set1_epi16(v); }
+  static FORCE_INLINE Vec set1_epi32(int v) { return _mm_set1_epi32(v); }
+  static FORCE_INLINE Vec set1_epi64x(int64_t v) { return _mm_set1_epi64x(v); }
+  static FORCE_INLINE Vec bcast128(__m128i v) { return v; }
+  static FORCE_INLINE Vec bit_and(Vec a, Vec b) { return _mm_and_si128(a, b); }
+  static FORCE_INLINE Vec bit_andnot(Vec a, Vec b) {
+    return _mm_andnot_si128(a, b);
+  }
+  static FORCE_INLINE Vec bit_or(Vec a, Vec b) { return _mm_or_si128(a, b); }
+  static FORCE_INLINE Vec bit_xor(Vec a, Vec b) { return _mm_xor_si128(a, b); }
+  static FORCE_INLINE Vec add_epi16(Vec a, Vec b) {
+    return _mm_add_epi16(a, b);
+  }
+  static FORCE_INLINE Vec adds_epu8(Vec a, Vec b) {
+    return _mm_adds_epu8(a, b);
+  }
+  static FORCE_INLINE Vec subs_epu8(Vec a, Vec b) {
+    return _mm_subs_epu8(a, b);
+  }
+  template <int N> static FORCE_INLINE Vec slli_epi16(Vec a) {
+    return _mm_slli_epi16(a, N);
+  }
+  template <int N> static FORCE_INLINE Vec srli_epi16(Vec a) {
+    return _mm_srli_epi16(a, N);
+  }
+  template <int N> static FORCE_INLINE Vec srli_epi32(Vec a) {
+    return _mm_srli_epi32(a, N);
+  }
+  static FORCE_INLINE Vec unpacklo_epi8(Vec a, Vec b) {
+    return _mm_unpacklo_epi8(a, b);
+  }
+  static FORCE_INLINE Vec unpackhi_epi8(Vec a, Vec b) {
+    return _mm_unpackhi_epi8(a, b);
+  }
+  static FORCE_INLINE Vec shuffle_epi8(Vec a, Vec b) {
+    return _mm_shuffle_epi8(a, b);
+  }
+  static FORCE_INLINE Vec maddubs_epi16(Vec a, Vec b) {
+    return _mm_maddubs_epi16(a, b);
+  }
+  static FORCE_INLINE Vec madd_epi16(Vec a, Vec b) {
+    return _mm_madd_epi16(a, b);
+  }
+  static FORCE_INLINE Vec mulhi_epu16(Vec a, Vec b) {
+    return _mm_mulhi_epu16(a, b);
+  }
+  static FORCE_INLINE Vec sad_epu8(Vec a, Vec b) {
+    return _mm_sad_epu8(a, b);
+  }
+  static FORCE_INLINE void store(void *p, Vec v) {
+    _mm_store_si128((__m128i *)p, v);
+  }
+  static FORCE_INLINE Vec sllv_epi32(Vec a, Vec b) {
+    return _mm_sllv_epi32(a, b);
+  }
+  static FORCE_INLINE Vec srlv_epi64(Vec a, Vec b) {
+    return _mm_srlv_epi64(a, b);
+  }
+  static FORCE_INLINE Vec maskz_shuffle_epi8(Mask k, Vec a, Vec b) {
+    return _mm_maskz_shuffle_epi8(k, a, b);
+  }
+  static FORCE_INLINE Vec mask_shuffle_epi8(Vec src, Mask k, Vec a, Vec b) {
+    return _mm_mask_shuffle_epi8(src, k, a, b);
+  }
+  static FORCE_INLINE Vec mask_mov_epi8(Vec src, Mask k, Vec a) {
+    return _mm_mask_mov_epi8(src, k, a);
+  }
+  static FORCE_INLINE Mask movepi8_mask(Vec a) {
+    return _mm_movepi8_mask(a);
+  }
+};
+#endif
 
 template <size_t W = SIMD_WIDTH>
 static FORCE_INLINE void PackBitsLong(typename Simd<W>::Vec nbits,
@@ -1138,7 +1332,9 @@ WriteBitsLong(typename Simd<W>::Vec nbits, typename Simd<W>::Vec bits_lo,
 
   static constexpr uint8_t kPerm16[] = {0, 1, 2, 3};
   static constexpr uint8_t kPerm32[] = {0, 1, 4, 5, 2, 3, 6, 7};
-  const uint8_t *perm = W == 32 ? kPerm32 : kPerm16;
+  static constexpr uint8_t kPerm64[] = {0, 1, 8,  9,  2, 3, 10, 11,
+                                        4, 5, 12, 13, 6, 7, 14, 15};
+  const uint8_t *perm = W == 64 ? kPerm64 : (W == 32 ? kPerm32 : kPerm16);
 
   const size_t nchunks = (bytes_in_vec + 3) >> 2;
   for (size_t ii = 0; ii < nchunks; ii++) {
@@ -1365,6 +1561,44 @@ static FORCE_INLINE bool
 LookupHuffman(typename Simd<W>::Vec bytes, size_t bytes_in_vec,
               const EncodeLuts<W> &luts, typename Simd<W>::Vec &nbits,
               typename Simd<W>::Vec &bits_lo, typename Simd<W>::Vec &bits_hi) {
+#if FPNGE_AVX512
+  using S = Simd<W>;
+  auto idx_lo = S::adds_epu8(bytes, S::set1_epi8(0x70));
+  auto idx_hi =
+      S::adds_epu8(S::bit_xor(bytes, S::set1_epi8(-1)), S::set1_epi8(0x70));
+  typename S::Mask active = S::kAllMask;
+  if (is_partial) {
+    assert(bytes_in_vec >= 1 && bytes_in_vec <= W);
+    active = S::active_mask(bytes_in_vec);
+    nbits = S::bit_or(
+        S::maskz_shuffle_epi8(active, luts.first16_nbits, idx_lo),
+        S::maskz_shuffle_epi8(active, luts.last16_nbits_rev, idx_hi));
+    bits_lo = S::bit_or(
+        S::maskz_shuffle_epi8(active, luts.first16_bits, idx_lo),
+        S::maskz_shuffle_epi8(active, luts.last16_bits_rev, idx_hi));
+  } else {
+    nbits = S::bit_or(S::shuffle_epi8(luts.first16_nbits, idx_lo),
+                      S::shuffle_epi8(luts.last16_nbits_rev, idx_hi));
+    bits_lo = S::bit_or(S::shuffle_epi8(luts.first16_bits, idx_lo),
+                        S::shuffle_epi8(luts.last16_bits_rev, idx_hi));
+  }
+  typename S::Mask is_mid_mask = S::movepi8_mask(S::bit_and(idx_lo, idx_hi));
+  if (is_partial) {
+    is_mid_mask &= active;
+  }
+  if (is_mid_mask != 0) {
+    auto idx_mid_lo =
+        S::bit_and(S::template srli_epi16<4>(bytes), S::set1_epi8(0x0F));
+    auto idx_mid_hi = S::bit_and(bytes, S::set1_epi8(0x0F));
+    bits_lo = S::mask_shuffle_epi8(bits_lo, is_mid_mask, luts.mid_lowbits,
+                                   idx_mid_lo);
+    bits_hi = S::maskz_shuffle_epi8(is_mid_mask, luts.bitrev, idx_mid_hi);
+    nbits = S::mask_mov_epi8(nbits, is_mid_mask,
+                             S::set1_epi8(HuffmanTable::kMidNBits));
+    return true;
+  }
+  return false;
+#else
   MIVEC maskv = is_partial ? MMSI(loadu)((MIVEC *)(kMaskVec - bytes_in_vec))
                            : MMSI(setzero)();
   auto idx_lo = MM(adds_epu8)(bytes, MM(set1_epi8)(0x70));
@@ -1397,6 +1631,7 @@ LookupHuffman(typename Simd<W>::Vec bytes, size_t bytes_in_vec,
     return true;
   }
   return false;
+#endif
 }
 
 template <bool is_partial, size_t W = SIMD_WIDTH>
@@ -1417,8 +1652,14 @@ static NOINLINE void EncodePartialChunk(const MIVEC bytes,
                                           const HuffmanTable &table,
                                           BitWriter *__restrict writer) {
   BitWriter lw = *writer;
+#if SIMD_WIDTH == 64
+  assert(bytes_in_vec >= 1 && bytes_in_vec <= 16);
+  EncodeLuts<16> luts(table);
+  EncodeVec<true, 16>(_mm512_castsi512_si128(bytes), bytes_in_vec, luts, lw);
+#else
   EncodeLuts<> luts(table);
   EncodeVec<true>(bytes, bytes_in_vec, luts, lw);
+#endif
   *writer = lw;
 }
 
@@ -1442,6 +1683,33 @@ static NOINLINE void EncodeRLE(size_t run, const HuffmanTable &table,
   *writer = lw;
 }
 
+#if SIMD_WIDTH == 64
+static NOINLINE void EncodeMixed64(const MIVEC pdata, uint64_t nz, size_t &run,
+                                   const HuffmanTable &table,
+                                   BitWriter *__restrict writer) {
+  BitWriter lw = *writer;
+  EncodeLuts<16> luts(table);
+  const __m128i lanes[4] = {
+      _mm512_castsi512_si128(pdata),
+      _mm512_extracti32x4_epi32(pdata, 1),
+      _mm512_extracti32x4_epi32(pdata, 2),
+      _mm512_extracti32x4_epi32(pdata, 3),
+  };
+  for (size_t lane = 0; lane < 4; ++lane) {
+    if (uint16_t(nz >> (lane * 16)) == 0) {
+      run += 16;
+    } else {
+      if (run != 0) {
+        EncodeRLELocal(run, table, lw);
+        run = 0;
+      }
+      EncodeVec<false, 16>(lanes[lane], 16, luts, lw);
+    }
+  }
+  *writer = lw;
+}
+#endif
+
 template <size_t predictor>
 static NOINLINE void
 EncodeRowImpl(size_t bytes_per_line,
@@ -1459,7 +1727,9 @@ EncodeRowImpl(size_t bytes_per_line,
 
   auto flush_adler = [&]() FORCE_INLINE_LAMBDA {
     adler_accum_s2 = MM(add_epi32)(
-        adler_accum_s2, MM(slli_epi32)(adler_s1_sum, SIMD_WIDTH == 32 ? 5 : 4));
+        adler_accum_s2,
+        MM(slli_epi32)(adler_s1_sum,
+                       SIMD_WIDTH == 64 ? 6 : (SIMD_WIDTH == 32 ? 5 : 4)));
     adler_s1_sum = MMSI(setzero)();
 
     uint32_t ls1 = hadd(adler_accum_s1);
@@ -1493,7 +1763,11 @@ EncodeRowImpl(size_t bytes_per_line,
     auto bytes = pdata;
 
     alignas(SIMD_WIDTH) static constexpr int8_t kAdlerMuls[SIMD_WIDTH] = {
-#if SIMD_WIDTH == 32
+#if SIMD_WIDTH == 64
+        64, 63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49,
+        48, 47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37, 36, 35, 34, 33,
+#endif
+#if SIMD_WIDTH >= 32
         32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17,
 #endif
         16, 15, 14, 13, 12, 11, 10, 9,  8,  7,  6,  5,  4,  3,  2,  1};
@@ -1528,9 +1802,21 @@ EncodeRowImpl(size_t bytes_per_line,
     lw = *writer;
   };
 
+#if SIMD_WIDTH == 64
+  auto encode_mixed_cb = [&](const MIVEC pdata, uint64_t nz,
+                             size_t &run) FORCE_INLINE_LAMBDA {
+    *writer = lw;
+    EncodeMixed64(pdata, nz, run, table, writer);
+    lw = *writer;
+  };
+  ProcessRow<predictor>(bytes_per_line, current_row_buf, top_buf, left_buf,
+                        topleft_buf, encode_full_cb, encode_partial_cb,
+                        adler_chunk_cb, encode_rle_cb, encode_mixed_cb);
+#else
   ProcessRow<predictor>(bytes_per_line, current_row_buf, top_buf, left_buf,
                         topleft_buf, encode_full_cb, encode_partial_cb,
                         adler_chunk_cb, encode_rle_cb);
+#endif
 
   flush_adler();
   *writer = lw;
