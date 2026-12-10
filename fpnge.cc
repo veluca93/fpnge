@@ -128,6 +128,7 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
 #if FPNGE_AVX2
 #define MM(f) _mm256_##f
 #define MMSI(f) _mm256_##f##_si256
+#define SET1_EPI64(x) _mm256_set1_epi64x(x)
 #define MIVEC __m256i
 #define BCAST128 _mm256_broadcastsi128_si256
 // workaround for compilers not supporting _mm256_zextsi128_si256
@@ -149,6 +150,7 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
 #else
 #define MM(f) _mm_##f
 #define MMSI(f) _mm_##f##_si128
+#define SET1_EPI64(x) _mm_set1_epi64x(x)
 #define MIVEC __m128i
 #define BCAST128(v) (v)
 #define ZEXT128(v) (v)
@@ -971,22 +973,94 @@ TryPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
   }
 }
 
-static FORCE_INLINE void PackBitsLong(MIVEC nbits, MIVEC bits_lo, MIVEC bits_hi,
+template <size_t W> struct Simd;
+
+template <> struct Simd<SIMD_WIDTH> {
+  using Vec = MIVEC;
+  static FORCE_INLINE Vec setzero() { return MMSI(setzero)(); }
+  static FORCE_INLINE Vec set1_epi8(char v) { return MM(set1_epi8)(v); }
+  static FORCE_INLINE Vec set1_epi16(short v) { return MM(set1_epi16)(v); }
+  static FORCE_INLINE Vec set1_epi32(int v) { return MM(set1_epi32)(v); }
+  static FORCE_INLINE Vec set1_epi64x(int64_t v) { return SET1_EPI64(v); }
+  static FORCE_INLINE Vec bcast128(__m128i v) { return BCAST128(v); }
+  static FORCE_INLINE Vec bit_and(Vec a, Vec b) { return MMSI(and)(a, b); }
+  static FORCE_INLINE Vec bit_andnot(Vec a, Vec b) {
+    return MMSI(andnot)(a, b);
+  }
+  static FORCE_INLINE Vec bit_or(Vec a, Vec b) { return MMSI(or)(a, b); }
+  static FORCE_INLINE Vec bit_xor(Vec a, Vec b) { return MMSI(xor)(a, b); }
+  static FORCE_INLINE Vec add_epi16(Vec a, Vec b) {
+    return MM(add_epi16)(a, b);
+  }
+  static FORCE_INLINE Vec adds_epu8(Vec a, Vec b) {
+    return MM(adds_epu8)(a, b);
+  }
+  static FORCE_INLINE Vec subs_epu8(Vec a, Vec b) {
+    return MM(subs_epu8)(a, b);
+  }
+  template <int N> static FORCE_INLINE Vec slli_epi16(Vec a) {
+    return MM(slli_epi16)(a, N);
+  }
+  template <int N> static FORCE_INLINE Vec srli_epi16(Vec a) {
+    return MM(srli_epi16)(a, N);
+  }
+  template <int N> static FORCE_INLINE Vec srli_epi32(Vec a) {
+    return MM(srli_epi32)(a, N);
+  }
+  static FORCE_INLINE Vec unpacklo_epi8(Vec a, Vec b) {
+    return MM(unpacklo_epi8)(a, b);
+  }
+  static FORCE_INLINE Vec unpackhi_epi8(Vec a, Vec b) {
+    return MM(unpackhi_epi8)(a, b);
+  }
+  static FORCE_INLINE Vec shuffle_epi8(Vec a, Vec b) {
+    return MM(shuffle_epi8)(a, b);
+  }
+  static FORCE_INLINE Vec maddubs_epi16(Vec a, Vec b) {
+    return MM(maddubs_epi16)(a, b);
+  }
+  static FORCE_INLINE Vec madd_epi16(Vec a, Vec b) {
+    return MM(madd_epi16)(a, b);
+  }
+  static FORCE_INLINE Vec mulhi_epu16(Vec a, Vec b) {
+    return MM(mulhi_epu16)(a, b);
+  }
+  static FORCE_INLINE Vec sad_epu8(Vec a, Vec b) { return MM(sad_epu8)(a, b); }
+  static FORCE_INLINE void store(void *p, Vec v) { MMSI(store)((Vec *)p, v); }
+#if FPNGE_AVX2
+  static FORCE_INLINE Vec sllv_epi32(Vec a, Vec b) {
+    return MM(sllv_epi32)(a, b);
+  }
+  static FORCE_INLINE Vec srlv_epi64(Vec a, Vec b) {
+    return MM(srlv_epi64)(a, b);
+  }
+#endif
+};
+
+template <size_t W = SIMD_WIDTH>
+static FORCE_INLINE void PackBitsLong(typename Simd<W>::Vec nbits,
+                                      typename Simd<W>::Vec bits_lo,
+                                      typename Simd<W>::Vec bits_hi,
                                       uint32_t *nbits_a, uint64_t *bits_a) {
-  auto nbits0 = MM(unpacklo_epi8)(nbits, MMSI(setzero)());
-  auto nbits1 = MM(unpackhi_epi8)(nbits, MMSI(setzero)());
-  MIVEC bits0 = MM(unpacklo_epi8)(bits_lo, bits_hi);
-  MIVEC bits1 = MM(unpackhi_epi8)(bits_lo, bits_hi);
+  using S = Simd<W>;
+  auto zero = S::setzero();
+  auto nbits0 = S::unpacklo_epi8(nbits, zero);
+  auto nbits1 = S::unpackhi_epi8(nbits, zero);
+  auto bits0 = S::unpacklo_epi8(bits_lo, bits_hi);
+  auto bits1 = S::unpackhi_epi8(bits_lo, bits_hi);
 
   // 16 -> 32
-  auto nbits0_32_lo = MMSI(and)(nbits0, MM(set1_epi32)(0xFFFF));
-  auto nbits1_32_lo = MMSI(and)(nbits1, MM(set1_epi32)(0xFFFF));
+  auto mask16 = S::set1_epi32(0xFFFF);
+  auto nbits0_32_lo = S::bit_and(nbits0, mask16);
+  auto nbits1_32_lo = S::bit_and(nbits1, mask16);
 
-  auto bits0_32_lo = MMSI(and)(bits0, MM(set1_epi32)(0xFFFF));
-  auto bits1_32_lo = MMSI(and)(bits1, MM(set1_epi32)(0xFFFF));
+  auto bits0_32_lo = S::bit_and(bits0, mask16);
+  auto bits1_32_lo = S::bit_and(bits1, mask16);
 #if FPNGE_AVX2
-  auto bits0_32_hi = MM(sllv_epi32)(MM(srli_epi32)(bits0, 16), nbits0_32_lo);
-  auto bits1_32_hi = MM(sllv_epi32)(MM(srli_epi32)(bits1, 16), nbits1_32_lo);
+  auto bits0_32_hi =
+      S::sllv_epi32(S::template srli_epi32<16>(bits0), nbits0_32_lo);
+  auto bits1_32_hi =
+      S::sllv_epi32(S::template srli_epi32<16>(bits1), nbits1_32_lo);
 #else
   // emulate variable shift by abusing float exponents
   // this works because Huffman symbols are not allowed to exceed 15 bits, so
@@ -1005,19 +1079,20 @@ static FORCE_INLINE void PackBitsLong(MIVEC nbits, MIVEC bits_lo, MIVEC bits_hi,
   bits1_32_hi = MM(cvtps_epi32)(_mm_castsi128_ps(bits1_32_hi));
 #endif
 
-  nbits0 = MM(madd_epi16)(nbits0, MM(set1_epi16)(1));
-  nbits1 = MM(madd_epi16)(nbits1, MM(set1_epi16)(1));
-  auto bits0_32 = MMSI(or)(bits0_32_lo, bits0_32_hi);
-  auto bits1_32 = MMSI(or)(bits1_32_lo, bits1_32_hi);
+  auto ones16 = S::set1_epi16(1);
+  nbits0 = S::madd_epi16(nbits0, ones16);
+  nbits1 = S::madd_epi16(nbits1, ones16);
+  auto bits0_32 = S::bit_or(bits0_32_lo, bits0_32_hi);
+  auto bits1_32 = S::bit_or(bits1_32_lo, bits1_32_hi);
 
   // 32 -> 64
 #if FPNGE_AVX2
-  auto nbits_inv0_64_lo = MM(subs_epu8)(MM(set1_epi64x)(32), nbits0);
-  auto nbits_inv1_64_lo = MM(subs_epu8)(MM(set1_epi64x)(32), nbits1);
-  bits0 = MM(sllv_epi32)(bits0_32, nbits_inv0_64_lo);
-  bits1 = MM(sllv_epi32)(bits1_32, nbits_inv1_64_lo);
-  bits0 = MM(srlv_epi64)(bits0, nbits_inv0_64_lo);
-  bits1 = MM(srlv_epi64)(bits1, nbits_inv1_64_lo);
+  auto nbits_inv0_64_lo = S::subs_epu8(S::set1_epi64x(32), nbits0);
+  auto nbits_inv1_64_lo = S::subs_epu8(S::set1_epi64x(32), nbits1);
+  bits0 = S::sllv_epi32(bits0_32, nbits_inv0_64_lo);
+  bits1 = S::sllv_epi32(bits1_32, nbits_inv1_64_lo);
+  bits0 = S::srlv_epi64(bits0, nbits_inv0_64_lo);
+  bits1 = S::srlv_epi64(bits1, nbits_inv1_64_lo);
 #else
   auto nbits0_64_lo = MMSI(and)(nbits0, MM(set1_epi64x)(0xFFFFFFFF));
   auto nbits1_64_lo = MMSI(and)(nbits1, MM(set1_epi64x)(0xFFFFFFFF));
@@ -1042,61 +1117,64 @@ static FORCE_INLINE void PackBitsLong(MIVEC nbits, MIVEC bits_lo, MIVEC bits_hi,
   bits1 = MMSI(or)(bits1_64_lo, bits1_64_hi);
 #endif
 
-  auto bit_count = MM(maddubs_epi16)(nbits, MM(set1_epi8)(1));
-  auto nbits01 = MM(madd_epi16)(bit_count, MM(set1_epi16)(1));
+  auto bit_count = S::maddubs_epi16(nbits, S::set1_epi8(1));
+  auto nbits01 = S::madd_epi16(bit_count, ones16);
 
   // nbits_a <= 48 as we have at most 12 bits per symbol, so the call to the
   // writer is safe.
-  MMSI(store)((MIVEC *)nbits_a, nbits01);
-  MMSI(store)((MIVEC *)bits_a, bits0);
-  MMSI(store)((MIVEC *)bits_a + 1, bits1);
+  S::store(nbits_a, nbits01);
+  S::store(bits_a, bits0);
+  S::store(bits_a + W / 8, bits1);
 }
 
-static FORCE_INLINE void WriteBitsLong(MIVEC nbits, MIVEC bits_lo,
-                                       MIVEC bits_hi, size_t bytes_in_vec,
-                                       BitWriter &writer) {
-  alignas(SIMD_WIDTH) uint32_t nbits_a[SIMD_WIDTH / 4];
-  alignas(SIMD_WIDTH) uint64_t bits_a[SIMD_WIDTH / 4];
-  PackBitsLong(nbits, bits_lo, bits_hi, nbits_a, bits_a);
+template <size_t W = SIMD_WIDTH>
+static FORCE_INLINE void
+WriteBitsLong(typename Simd<W>::Vec nbits, typename Simd<W>::Vec bits_lo,
+              typename Simd<W>::Vec bits_hi, size_t bytes_in_vec,
+              BitWriter &writer) {
+  alignas(W) uint32_t nbits_a[W / 4];
+  alignas(W) uint64_t bits_a[W / 4];
+  PackBitsLong<W>(nbits, bits_lo, bits_hi, nbits_a, bits_a);
 
-#if FPNGE_AVX2
-  constexpr uint8_t kPerm[] = {0, 1, 4, 5, 2, 3, 6, 7};
-#else
-  constexpr uint8_t kPerm[] = {0, 1, 2, 3};
-#endif
+  static constexpr uint8_t kPerm16[] = {0, 1, 2, 3};
+  static constexpr uint8_t kPerm32[] = {0, 1, 4, 5, 2, 3, 6, 7};
+  const uint8_t *perm = W == 32 ? kPerm32 : kPerm16;
 
   const size_t nchunks = (bytes_in_vec + 3) >> 2;
   for (size_t ii = 0; ii < nchunks; ii++) {
-    writer.Write(nbits_a[ii], bits_a[kPerm[ii]]);
+    writer.Write(nbits_a[ii], bits_a[perm[ii]]);
   }
 }
 
 // as above, but where nbits <= 8, so we can ignore bits_hi
-static FORCE_INLINE void PackBitsShort(MIVEC nbits, MIVEC bits,
+template <size_t W = SIMD_WIDTH>
+static FORCE_INLINE void PackBitsShort(typename Simd<W>::Vec nbits,
+                                       typename Simd<W>::Vec bits,
                                        uint64_t *nbits_a, uint64_t *bits_a) {
-  auto bit_count = MM(sad_epu8)(nbits, MMSI(setzero)());
-  MMSI(store)((MIVEC *)nbits_a, bit_count);
+  using S = Simd<W>;
+  auto bit_count = S::sad_epu8(nbits, S::setzero());
+  S::store(nbits_a, bit_count);
 
   // 8 -> 16
-  auto prod = MM(slli_epi16)(
-      MM(shuffle_epi8)(BCAST128(_mm_set_epi32(
-                           //  since we can't handle 8 bits, we'll under-shift
-                           //  it and do an extra shift later on
-                           -1, 0xffffff80, 0x40201008, 0x040201ff)),
-                       nbits),
-      8);
-  auto bits_hi =
-      MM(mulhi_epu16)(MMSI(andnot)(MM(set1_epi16)(0xff), bits), prod);
-  bits_hi = MM(add_epi16)(bits_hi, bits_hi); // fix under-shifting
-  bits = MMSI(or)(MMSI(and)(bits, MM(set1_epi16)(0xff)), bits_hi);
-  nbits = MM(maddubs_epi16)(nbits, MM(set1_epi8)(1));
+  auto prod = S::template slli_epi16<8>(S::shuffle_epi8(
+      S::bcast128(_mm_set_epi32(
+          //  since we can't handle 8 bits, we'll under-shift
+          //  it and do an extra shift later on
+          -1, 0xffffff80, 0x40201008, 0x040201ff)),
+      nbits));
+  auto lo_byte_mask = S::set1_epi16(0xff);
+  auto bits_hi = S::mulhi_epu16(S::bit_andnot(lo_byte_mask, bits), prod);
+  bits_hi = S::add_epi16(bits_hi, bits_hi); // fix under-shifting
+  bits = S::bit_or(S::bit_and(bits, lo_byte_mask), bits_hi);
+  nbits = S::maddubs_epi16(nbits, S::set1_epi8(1));
 
   // 16 -> 32
-  auto nbits_32_lo = MMSI(and)(nbits, MM(set1_epi32)(0xFFFF));
-  auto bits_32_lo = MMSI(and)(bits, MM(set1_epi32)(0xFFFF));
-  auto bits_32_hi = MM(srli_epi32)(bits, 16);
+  auto mask16 = S::set1_epi32(0xFFFF);
+  auto nbits_32_lo = S::bit_and(nbits, mask16);
+  auto bits_32_lo = S::bit_and(bits, mask16);
+  auto bits_32_hi = S::template srli_epi32<16>(bits);
 #if FPNGE_AVX2
-  bits_32_hi = MM(sllv_epi32)(bits_32_hi, nbits_32_lo);
+  bits_32_hi = S::sllv_epi32(bits_32_hi, nbits_32_lo);
 #else
   // need to avoid overflow when converting float -> int, because it converts to
   // a signed int; do this by offsetting the shift by 1
@@ -1106,14 +1184,14 @@ static FORCE_INLINE void PackBitsShort(MIVEC nbits, MIVEC bits,
   bits_32_hi = MM(cvtps_epi32)(_mm_castsi128_ps(bits_32_hi));
   bits_32_hi = MM(add_epi32)(bits_32_hi, bits_32_hi); // fix under-shifting
 #endif
-  nbits = MM(madd_epi16)(nbits, MM(set1_epi16)(1));
-  bits = MMSI(or)(bits_32_lo, bits_32_hi);
+  nbits = S::madd_epi16(nbits, S::set1_epi16(1));
+  bits = S::bit_or(bits_32_lo, bits_32_hi);
 
   // 32 -> 64
 #if FPNGE_AVX2
-  auto nbits_inv_64_lo = MM(subs_epu8)(MM(set1_epi64x)(32), nbits);
-  bits = MM(sllv_epi32)(bits, nbits_inv_64_lo);
-  bits = MM(srlv_epi64)(bits, nbits_inv_64_lo);
+  auto nbits_inv_64_lo = S::subs_epu8(S::set1_epi64x(32), nbits);
+  bits = S::sllv_epi32(bits, nbits_inv_64_lo);
+  bits = S::srlv_epi64(bits, nbits_inv_64_lo);
 #else
   auto nbits_64_lo = MMSI(and)(nbits, MM(set1_epi64x)(0xFFFFFFFF));
   auto bits_64_lo = MMSI(and)(bits, MM(set1_epi64x)(0xFFFFFFFF));
@@ -1125,7 +1203,7 @@ static FORCE_INLINE void PackBitsShort(MIVEC nbits, MIVEC bits,
   bits = MMSI(or)(bits_64_lo, bits_64_hi);
 #endif
 
-  MMSI(store)((MIVEC *)bits_a, bits);
+  S::store(bits_a, bits);
 }
 
 static FORCE_INLINE void EmitShortChunk(uint32_t count, uint64_t bits64,
@@ -1139,12 +1217,14 @@ static FORCE_INLINE void EmitShortChunk(uint32_t count, uint64_t bits64,
   writer.Write(count, bits64);
 }
 
-static FORCE_INLINE void WriteBitsShort(MIVEC nbits, MIVEC bits,
+template <size_t W = SIMD_WIDTH>
+static FORCE_INLINE void WriteBitsShort(typename Simd<W>::Vec nbits,
+                                        typename Simd<W>::Vec bits,
                                         size_t bytes_in_vec,
                                         BitWriter &writer) {
-  alignas(SIMD_WIDTH) uint64_t nbits_a[SIMD_WIDTH / 8];
-  alignas(SIMD_WIDTH) uint64_t bits_a[SIMD_WIDTH / 8];
-  PackBitsShort(nbits, bits, nbits_a, bits_a);
+  alignas(W) uint64_t nbits_a[W / 8];
+  alignas(W) uint64_t bits_a[W / 8];
+  PackBitsShort<W>(nbits, bits, nbits_a, bits_a);
 
   const size_t nchunks = (bytes_in_vec + 7) >> 3;
   for (size_t ii = 0; ii < nchunks; ii++) {
@@ -1258,30 +1338,33 @@ SelectPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
   return predictor;
 }
 
-struct EncodeLuts {
-  MIVEC first16_nbits, last16_nbits_rev;
-  MIVEC first16_bits, last16_bits_rev;
-  MIVEC mid_lowbits, bitrev;
+template <size_t W = SIMD_WIDTH> struct EncodeLuts {
+  using S = Simd<W>;
+  using Vec = typename S::Vec;
+  Vec first16_nbits, last16_nbits_rev;
+  Vec first16_bits, last16_bits_rev;
+  Vec mid_lowbits, bitrev;
 
   explicit FORCE_INLINE EncodeLuts(const HuffmanTable &table)
       : first16_nbits(
-            BCAST128(_mm_load_si128((const __m128i *)table.first16_nbits))),
-        last16_nbits_rev(
-            BCAST128(_mm_load_si128((const __m128i *)table.last16_nbits_rev))),
+            S::bcast128(_mm_load_si128((const __m128i *)table.first16_nbits))),
+        last16_nbits_rev(S::bcast128(
+            _mm_load_si128((const __m128i *)table.last16_nbits_rev))),
         first16_bits(
-            BCAST128(_mm_load_si128((const __m128i *)table.first16_bits))),
-        last16_bits_rev(
-            BCAST128(_mm_load_si128((const __m128i *)table.last16_bits_rev))),
+            S::bcast128(_mm_load_si128((const __m128i *)table.first16_bits))),
+        last16_bits_rev(S::bcast128(
+            _mm_load_si128((const __m128i *)table.last16_bits_rev))),
         mid_lowbits(
-            BCAST128(_mm_load_si128((const __m128i *)table.mid_lowbits))),
-        bitrev(BCAST128(
+            S::bcast128(_mm_load_si128((const __m128i *)table.mid_lowbits))),
+        bitrev(S::bcast128(
             _mm_load_si128((const __m128i *)kBitReverseNibbleLookup))) {}
 };
 
-template <bool is_partial>
-static FORCE_INLINE bool LookupHuffman(MIVEC bytes, size_t bytes_in_vec,
-                                       const EncodeLuts &luts, MIVEC &nbits,
-                                       MIVEC &bits_lo, MIVEC &bits_hi) {
+template <bool is_partial, size_t W = SIMD_WIDTH>
+static FORCE_INLINE bool
+LookupHuffman(typename Simd<W>::Vec bytes, size_t bytes_in_vec,
+              const EncodeLuts<W> &luts, typename Simd<W>::Vec &nbits,
+              typename Simd<W>::Vec &bits_lo, typename Simd<W>::Vec &bits_hi) {
   MIVEC maskv = is_partial ? MMSI(loadu)((MIVEC *)(kMaskVec - bytes_in_vec))
                            : MMSI(setzero)();
   auto idx_lo = MM(adds_epu8)(bytes, MM(set1_epi8)(0x70));
@@ -1316,15 +1399,16 @@ static FORCE_INLINE bool LookupHuffman(MIVEC bytes, size_t bytes_in_vec,
   return false;
 }
 
-template <bool is_partial>
-static FORCE_INLINE void EncodeVec(MIVEC bytes, size_t bytes_in_vec,
-                                   const EncodeLuts &luts, BitWriter &lw) {
-  MIVEC nbits, bits_lo, bits_hi;
-  if (LookupHuffman<is_partial>(bytes, bytes_in_vec, luts, nbits, bits_lo,
-                                bits_hi)) {
-    WriteBitsLong(nbits, bits_lo, bits_hi, bytes_in_vec, lw);
+template <bool is_partial, size_t W = SIMD_WIDTH>
+static FORCE_INLINE void
+EncodeVec(typename Simd<W>::Vec bytes, size_t bytes_in_vec,
+          const EncodeLuts<W> &luts, BitWriter &lw) {
+  typename Simd<W>::Vec nbits, bits_lo, bits_hi;
+  if (LookupHuffman<is_partial, W>(bytes, bytes_in_vec, luts, nbits, bits_lo,
+                                   bits_hi)) {
+    WriteBitsLong<W>(nbits, bits_lo, bits_hi, bytes_in_vec, lw);
   } else {
-    WriteBitsShort(nbits, bits_lo, bytes_in_vec, lw);
+    WriteBitsShort<W>(nbits, bits_lo, bytes_in_vec, lw);
   }
 }
 
@@ -1333,7 +1417,7 @@ static NOINLINE void EncodePartialChunk(const MIVEC bytes,
                                           const HuffmanTable &table,
                                           BitWriter *__restrict writer) {
   BitWriter lw = *writer;
-  EncodeLuts luts(table);
+  EncodeLuts<> luts(table);
   EncodeVec<true>(bytes, bytes_in_vec, luts, lw);
   *writer = lw;
 }
@@ -1390,7 +1474,7 @@ EncodeRowImpl(size_t bytes_per_line,
   };
 
   BitWriter lw = *writer;
-  EncodeLuts luts(table);
+  EncodeLuts<> luts(table);
 
   auto encode_full_cb = [&](const MIVEC bytes) FORCE_INLINE_LAMBDA {
     EncodeVec<false>(bytes, SIMD_WIDTH, luts, lw);
@@ -1893,6 +1977,7 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
 
 #undef MM
 #undef MMSI
+#undef SET1_EPI64
 #undef MIVEC
 #undef BCAST128
 #undef ZEXT128
