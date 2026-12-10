@@ -50,8 +50,42 @@
 #error Requires SSE4.1 support minimum
 #endif
 
+#ifdef __AVX2__
+#define FPNGE_COMPILE_AVX2 1
+#else
+#define FPNGE_COMPILE_AVX2 0
+#endif
+
+#ifdef __PCLMUL__
+#define FPNGE_COMPILE_PCLMUL 1
+#else
+#define FPNGE_COMPILE_PCLMUL 0
+#endif
+
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) &&  \
+    defined(__AVX2__)
+#define FPNGE_COMPILE_AVX512 1
+#else
+#define FPNGE_COMPILE_AVX512 0
+#endif
+
+#if FPNGE_COMPILE_AVX512 && FPNGE_COMPILE_AVX2 && defined(__BMI2__) &&         \
+    FPNGE_COMPILE_PCLMUL
+#define FPNGE_NEED_AVX512_DISPATCH 0
+#else
+#define FPNGE_NEED_AVX512_DISPATCH 1
+#endif
+
+#if FPNGE_COMPILE_AVX512 ||                                                    \
+    (FPNGE_COMPILE_AVX2 && defined(__BMI2__) && FPNGE_COMPILE_PCLMUL)
+#define FPNGE_NEED_AVX2_DISPATCH 0
+#else
+#define FPNGE_NEED_AVX2_DISPATCH 1
+#endif
+
 #if (defined(__clang__) || defined(__GNUC__)) && !defined(_MSC_VER) &&         \
-    defined(PLATFORM_AMD64) && defined(__SSE4_1__) && !defined(__AVX2__) &&    \
+    defined(PLATFORM_AMD64) && (defined(__SSE4_1__) || FPNGE_COMPILE_AVX2) &&  \
+    (FPNGE_NEED_AVX2_DISPATCH || FPNGE_NEED_AVX512_DISPATCH) &&                \
     !defined(FPNGE_DISABLE_DYNAMIC_DISPATCH)
 #define FPNGE_ENABLE_DYNAMIC_DISPATCH 1
 #else
@@ -62,14 +96,17 @@
 #define FPNGE_SELF_INCLUDE
 
 namespace {
-namespace sse41 {
-#define FPNGE_AVX2 0
-#define FPNGE_AVX512 0
+namespace base {
+#define FPNGE_AVX2 FPNGE_COMPILE_AVX2
+#define FPNGE_PCLMUL FPNGE_COMPILE_PCLMUL
+#define FPNGE_AVX512 FPNGE_COMPILE_AVX512
 #include "fpnge.cc"
 #undef FPNGE_AVX2
+#undef FPNGE_PCLMUL
 #undef FPNGE_AVX512
-} // namespace sse41
+} // namespace base
 
+#if FPNGE_NEED_AVX2_DISPATCH
 #ifdef __clang__
 #pragma clang attribute push(                                                  \
     __attribute__((target("avx,avx2,pclmul,bmi2"))), apply_to = function)
@@ -94,17 +131,57 @@ namespace avx2 {
 #pragma GCC diagnostic pop
 #pragma GCC pop_options
 #endif
+#endif // FPNGE_NEED_AVX2_DISPATCH
+
+#if FPNGE_NEED_AVX512_DISPATCH
+#ifdef __clang__
+#pragma clang attribute push(                                                  \
+    __attribute__((                                                            \
+        target("avx,avx2,pclmul,bmi2,avx512f,avx512bw,avx512vl"))),            \
+    apply_to = function)
+#elif defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpsabi"
+#pragma GCC target("avx,avx2,pclmul,bmi2,avx512f,avx512bw,avx512vl")
+#endif
+namespace avx512 {
+#define FPNGE_AVX2 1
+#define FPNGE_PCLMUL 1
+#define FPNGE_AVX512 1
+#include "fpnge.cc"
+#undef FPNGE_AVX2
+#undef FPNGE_PCLMUL
+#undef FPNGE_AVX512
+} // namespace avx512
+#ifdef __clang__
+#pragma clang attribute pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#pragma GCC pop_options
+#endif
+#endif // FPNGE_NEED_AVX512_DISPATCH
 } // namespace
 
 using EncodeImplFn = size_t (*)(size_t, size_t, const void *, size_t, size_t,
                                 size_t, void *, const struct FPNGEOptions *);
 
 static NOINLINE EncodeImplFn SelectEncodeImpl() {
+  __builtin_cpu_init();
   if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("pclmul") &&
       __builtin_cpu_supports("bmi2")) {
+#if FPNGE_NEED_AVX512_DISPATCH
+    if (__builtin_cpu_supports("avx512f") &&
+        __builtin_cpu_supports("avx512bw") &&
+        __builtin_cpu_supports("avx512vl")) {
+      return &avx512::FPNGEEncodeImpl;
+    }
+#endif
+#if FPNGE_NEED_AVX2_DISPATCH
     return &avx2::FPNGEEncodeImpl;
+#endif
   }
-  return &sse41::FPNGEEncodeImpl;
+  return &base::FPNGEEncodeImpl;
 }
 
 extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
@@ -118,17 +195,9 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
 
 #undef FPNGE_SELF_INCLUDE
 #else // !FPNGE_ENABLE_DYNAMIC_DISPATCH
-#ifdef __AVX2__
-#define FPNGE_AVX2 1
-#else
-#define FPNGE_AVX2 0
-#endif
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) &&  \
-    defined(__AVX2__)
-#define FPNGE_AVX512 1
-#else
-#define FPNGE_AVX512 0
-#endif
+#define FPNGE_AVX2 FPNGE_COMPILE_AVX2
+#define FPNGE_PCLMUL FPNGE_COMPILE_PCLMUL
+#define FPNGE_AVX512 FPNGE_COMPILE_AVX512
 #endif // FPNGE_ENABLE_DYNAMIC_DISPATCH
 
 #endif // !FPNGE_SELF_INCLUDE
@@ -725,7 +794,7 @@ static void WriteHuffmanCode(const HuffmanTable &table,
   writer->Write(4, 0b1000);
 }
 
-#if defined(FPNGE_PCLMUL) || defined(__PCLMUL__)
+#if FPNGE_PCLMUL
 alignas(32) static const uint8_t pshufb_shf_table[] = {
     0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a,
     0x8b, 0x8c, 0x8d, 0x8e, 0x8f, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05,
