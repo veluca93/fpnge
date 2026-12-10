@@ -229,11 +229,15 @@ template <size_t W> struct Simd;
   }
 
 #define FPNGE_DEFINE_SIMD_VECMASK(VEC, PFX)                                    \
+  using LaneMask = uint32_t;                                                   \
   static FORCE_INLINE Vec cmpeq_epi8(Vec a, Vec b) {                           \
     return PFX##_cmpeq_epi8(a, b);                                             \
   }                                                                            \
   static FORCE_INLINE uint32_t movemask_epi8(Vec a) {                          \
     return static_cast<uint32_t>(PFX##_movemask_epi8(a));                      \
+  }                                                                            \
+  static FORCE_INLINE LaneMask nonzero_mask(Vec v) {                           \
+    return kMask & ~movemask_epi8(cmpeq_epi8(v, setzero()));                   \
   }                                                                            \
   static FORCE_INLINE Vec blendv_epi8(Vec a, Vec b, Vec mask) {                \
     return PFX##_blendv_epi8(a, b, mask);                                      \
@@ -249,7 +253,7 @@ template <size_t W> struct Simd;
 
 template <> struct Simd<16> {
   enum : size_t { kWidth = 16 };
-  enum : uint32_t { kMask = 0xffffU };
+  enum : uint32_t { kMask = 0xffffU, kLaneLo = 0x0001u };
   FPNGE_DEFINE_SIMD_COMMON(__m128i, _mm, si128)
   FPNGE_DEFINE_SIMD_VECMASK(__m128i, _mm)
   static FORCE_INLINE Vec set1_epi64(long long v) {
@@ -258,12 +262,13 @@ template <> struct Simd<16> {
   static FORCE_INLINE Vec bcast128(__m128i v) { return v; }
   static FORCE_INLINE Vec zext128(__m128i v) { return v; }
   static FORCE_INLINE Vec int2vec(int v) { return _mm_cvtsi32_si128(v); }
+  static FORCE_INLINE __m128i extract128(Vec v, size_t) { return v; }
 };
 
 #if FPNGE_AVX2
 template <> struct Simd<32> {
   enum : size_t { kWidth = 32 };
-  enum : uint32_t { kMask = 0xffffffffU };
+  enum : uint32_t { kMask = 0xffffffffU, kLaneLo = 0x00010001u };
   FPNGE_DEFINE_SIMD_COMMON(__m256i, _mm256, si256)
   FPNGE_DEFINE_SIMD_VECMASK(__m256i, _mm256)
   FPNGE_DEFINE_SIMD_VARSHIFT(__m256i, _mm256)
@@ -290,6 +295,10 @@ template <> struct Simd<32> {
   }
   static FORCE_INLINE Vec int2vec(int v) {
     return zext128(_mm_cvtsi32_si128(v));
+  }
+  static FORCE_INLINE __m128i extract128(Vec v, size_t lane) {
+    return lane == 0 ? _mm256_castsi256_si128(v)
+                     : _mm256_extracti128_si256(v, 1);
   }
 };
 #endif
@@ -894,39 +903,33 @@ static const uint8_t *kMaskVec =
     reinterpret_cast<const uint8_t *>(_kMaskVec) + kSimdWidth;
 
 template <size_t predictor, typename CB_FULL, typename CB_PARTIAL,
-          typename CB_ADL, typename CB_RLE>
+          typename CB_ADL, typename CB_RLE, typename CB_MIXED>
 static FORCE_INLINE void
 ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
            const unsigned char *top_buf, const unsigned char *left_buf,
            const unsigned char *topleft_buf, CB_FULL &&cb_full,
-           CB_PARTIAL &&cb_partial, CB_ADL &&cb_adl, CB_RLE &&cb_rle) {
+           CB_PARTIAL &&cb_partial, CB_ADL &&cb_adl, CB_RLE &&cb_rle,
+           CB_MIXED &&cb_mixed) {
   using S = DefaultSimd;
+  using LaneMask = S::LaneMask;
+  constexpr LaneMask kLaneLo = S::kLaneLo;
+  constexpr LaneMask kLaneHi = kLaneLo << 15;
   size_t run = 0;
   size_t i = 0;
   for (; i + S::kWidth <= bytes_per_line; i += S::kWidth) {
     auto pdata = PredictVec<predictor>(current_row_buf, top_buf, left_buf,
                                        topleft_buf, i);
-    uint32_t pdatais0 = S::movemask_epi8(S::cmpeq_epi8(pdata, S::setzero()));
-    if (pdatais0 == S::kMask) {
+    LaneMask nz = S::nonzero_mask(pdata);
+    if (nz == 0) {
       run += S::kWidth;
-#if FPNGE_AVX2
-    } else if ((pdatais0 & 0xFFFFu) == 0xFFFFu) {
-      cb_rle(run + 16);
-      run = 0;
-      cb_partial(S::zext128(_mm256_extracti128_si256(pdata, 1)), 16);
-    } else if ((pdatais0 >> 16) == 0xFFFFu) {
-      if (run != 0) {
-        cb_rle(run);
-      }
-      cb_partial(pdata, 16);
-      run = 16;
-#endif
-    } else {
+    } else if ((((nz - kLaneLo) & ~nz) & kLaneHi) == 0) {
       if (run != 0) {
         cb_rle(run);
         run = 0;
       }
       cb_full(pdata);
+    } else {
+      cb_mixed(pdata, nz, run);
     }
     cb_adl(pdata, S::kWidth, i);
   }
@@ -934,24 +937,18 @@ ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
   if (bytes_remaining) {
     auto pdata = PredictVec<predictor>(current_row_buf, top_buf, left_buf,
                                        topleft_buf, i);
-    uint32_t pdatais0 = S::movemask_epi8(S::cmpeq_epi8(pdata, S::setzero()));
+    LaneMask nz = S::nonzero_mask(pdata);
     for (size_t off = 0; off < bytes_remaining; off += 16) {
       size_t len = std::min<size_t>(16, bytes_remaining - off);
       uint32_t mask = (1u << len) - 1;
-      if (((pdatais0 >> off) & mask) == mask && run + len >= 16) {
+      if ((static_cast<uint32_t>(nz >> off) & mask) == 0 && run + len >= 16) {
         run += len;
       } else {
         if (run != 0) {
           cb_rle(run);
           run = 0;
         }
-#if FPNGE_AVX2
-        cb_partial(off == 0 ? pdata
-                            : S::zext128(_mm256_extracti128_si256(pdata, 1)),
-                   len);
-#else
-        cb_partial(pdata, len);
-#endif
+        cb_partial(S::zext128(S::extract128(pdata, off / 16)), len);
       }
     }
     cb_adl(pdata, bytes_remaining, i);
@@ -959,6 +956,38 @@ ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
   if (run != 0) {
     cb_rle(run);
   }
+}
+
+template <size_t predictor, typename CB_FULL, typename CB_PARTIAL,
+          typename CB_ADL, typename CB_RLE>
+static FORCE_INLINE void
+ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
+           const unsigned char *top_buf, const unsigned char *left_buf,
+           const unsigned char *topleft_buf, CB_FULL &&cb_full,
+           CB_PARTIAL &&cb_partial, CB_ADL &&cb_adl, CB_RLE &&cb_rle) {
+  using S = DefaultSimd;
+  ProcessRow<predictor>(
+      bytes_per_line, current_row_buf, top_buf, left_buf, topleft_buf,
+      cb_full, cb_partial, cb_adl, cb_rle,
+      [&](const Vec pdata, S::LaneMask nz, size_t &run) FORCE_INLINE_LAMBDA {
+#if FPNGE_AVX2
+        if ((nz & 0xFFFFu) == 0) {
+          cb_rle(run + 16);
+          run = 0;
+          cb_partial(S::zext128(_mm256_extracti128_si256(pdata, 1)), 16);
+        } else {
+          if (run != 0) {
+            cb_rle(run);
+          }
+          cb_partial(pdata, 16);
+          run = 16;
+        }
+#else
+        (void)pdata;
+        (void)nz;
+        (void)run;
+#endif
+      });
 }
 
 template <typename CB_FULL, typename CB_PARTIAL, typename CB_ADL,
@@ -988,7 +1017,8 @@ ProcessRow(uint8_t predictor, size_t bytes_per_line,
   }
 }
 
-template <typename CB> static void ForAllRLESymbols(size_t length, CB &&cb) {
+template <typename CB>
+static FORCE_INLINE void ForAllRLESymbols(size_t length, CB &&cb) {
   assert(length >= 4);
   length -= 1;
 
@@ -1471,9 +1501,8 @@ static NOINLINE void EncodePartialChunk(const Vec bytes,
   *writer = lw;
 }
 
-static NOINLINE void EncodeRLE(size_t run, const HuffmanTable &table,
-                               BitWriter *__restrict writer) {
-  BitWriter lw = *writer;
+static FORCE_INLINE void EncodeRLELocal(size_t run, const HuffmanTable &table,
+                                        BitWriter &lw) {
   lw.Write(table.first16_nbits[0], table.first16_bits[0]);
   ForAllRLESymbols(run, [&](size_t len, size_t count) {
     uint32_t bits = (table.dist_bits << table.lz77_length_nbits[len]) |
@@ -1483,6 +1512,12 @@ static NOINLINE void EncodeRLE(size_t run, const HuffmanTable &table,
       lw.Write(nbits, bits);
     }
   });
+}
+
+static NOINLINE void EncodeRLE(size_t run, const HuffmanTable &table,
+                               BitWriter *__restrict writer) {
+  BitWriter lw = *writer;
+  EncodeRLELocal(run, table, lw);
   *writer = lw;
 }
 
