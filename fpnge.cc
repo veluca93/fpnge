@@ -607,7 +607,7 @@ struct BitWriter {
   }
 
   unsigned char *out;
-  size_t bits_in_buffer = 0;
+  uint32_t bits_in_buffer = 0;
   uint64_t buffer = 0;
 };
 
