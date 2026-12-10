@@ -125,39 +125,186 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
 
 #if defined(FPNGE_SELF_INCLUDE) || !FPNGE_ENABLE_DYNAMIC_DISPATCH
 
+namespace {
+
+template <size_t W> struct Simd;
+
+#define FPNGE_DEFINE_SIMD_COMMON(VEC, PFX, SI)                                 \
+  using Vec = VEC;                                                             \
+  static FORCE_INLINE Vec setzero() { return PFX##_setzero_##SI(); }           \
+  static FORCE_INLINE Vec load(const void *p) {                                \
+    return PFX##_load_##SI(reinterpret_cast<const VEC *>(p));                  \
+  }                                                                            \
+  static FORCE_INLINE Vec loadu(const void *p) {                               \
+    return PFX##_loadu_##SI(reinterpret_cast<const VEC *>(p));                 \
+  }                                                                            \
+  static FORCE_INLINE void store(void *p, Vec v) {                             \
+    PFX##_store_##SI(reinterpret_cast<VEC *>(p), v);                           \
+  }                                                                            \
+  static FORCE_INLINE void storeu(void *p, Vec v) {                            \
+    PFX##_storeu_##SI(reinterpret_cast<VEC *>(p), v);                          \
+  }                                                                            \
+  static FORCE_INLINE Vec set1_epi8(char v) { return PFX##_set1_epi8(v); }     \
+  static FORCE_INLINE Vec set1_epi16(short v) { return PFX##_set1_epi16(v); }  \
+  static FORCE_INLINE Vec set1_epi32(int v) { return PFX##_set1_epi32(v); }    \
+  static FORCE_INLINE Vec bit_and(Vec a, Vec b) {                              \
+    return PFX##_and_##SI(a, b);                                               \
+  }                                                                            \
+  static FORCE_INLINE Vec bit_andnot(Vec a, Vec b) {                           \
+    return PFX##_andnot_##SI(a, b);                                            \
+  }                                                                            \
+  static FORCE_INLINE Vec bit_or(Vec a, Vec b) { return PFX##_or_##SI(a, b); } \
+  static FORCE_INLINE Vec bit_xor(Vec a, Vec b) {                              \
+    return PFX##_xor_##SI(a, b);                                               \
+  }                                                                            \
+  static FORCE_INLINE Vec add_epi8(Vec a, Vec b) {                             \
+    return PFX##_add_epi8(a, b);                                               \
+  }                                                                            \
+  static FORCE_INLINE Vec sub_epi8(Vec a, Vec b) {                             \
+    return PFX##_sub_epi8(a, b);                                               \
+  }                                                                            \
+  static FORCE_INLINE Vec adds_epu8(Vec a, Vec b) {                            \
+    return PFX##_adds_epu8(a, b);                                              \
+  }                                                                            \
+  static FORCE_INLINE Vec subs_epu8(Vec a, Vec b) {                            \
+    return PFX##_subs_epu8(a, b);                                              \
+  }                                                                            \
+  static FORCE_INLINE Vec min_epu8(Vec a, Vec b) {                             \
+    return PFX##_min_epu8(a, b);                                               \
+  }                                                                            \
+  static FORCE_INLINE Vec max_epu8(Vec a, Vec b) {                             \
+    return PFX##_max_epu8(a, b);                                               \
+  }                                                                            \
+  static FORCE_INLINE Vec avg_epu8(Vec a, Vec b) {                             \
+    return PFX##_avg_epu8(a, b);                                               \
+  }                                                                            \
+  static FORCE_INLINE Vec abs_epi8(Vec a) { return PFX##_abs_epi8(a); }        \
+  static FORCE_INLINE Vec add_epi16(Vec a, Vec b) {                            \
+    return PFX##_add_epi16(a, b);                                              \
+  }                                                                            \
+  static FORCE_INLINE Vec add_epi32(Vec a, Vec b) {                            \
+    return PFX##_add_epi32(a, b);                                              \
+  }                                                                            \
+  static FORCE_INLINE Vec add_epi64(Vec a, Vec b) {                            \
+    return PFX##_add_epi64(a, b);                                              \
+  }                                                                            \
+  static FORCE_INLINE Vec mul_epu32(Vec a, Vec b) {                            \
+    return PFX##_mul_epu32(a, b);                                              \
+  }                                                                            \
+  static FORCE_INLINE Vec mulhi_epu16(Vec a, Vec b) {                          \
+    return PFX##_mulhi_epu16(a, b);                                            \
+  }                                                                            \
+  static FORCE_INLINE Vec maddubs_epi16(Vec a, Vec b) {                        \
+    return PFX##_maddubs_epi16(a, b);                                          \
+  }                                                                            \
+  static FORCE_INLINE Vec madd_epi16(Vec a, Vec b) {                           \
+    return PFX##_madd_epi16(a, b);                                             \
+  }                                                                            \
+  static FORCE_INLINE Vec sad_epu8(Vec a, Vec b) {                             \
+    return PFX##_sad_epu8(a, b);                                               \
+  }                                                                            \
+  template <int N> static FORCE_INLINE Vec slli_epi16(Vec a) {                 \
+    return PFX##_slli_epi16(a, N);                                             \
+  }                                                                            \
+  template <int N> static FORCE_INLINE Vec srli_epi16(Vec a) {                 \
+    return PFX##_srli_epi16(a, N);                                             \
+  }                                                                            \
+  template <int N> static FORCE_INLINE Vec slli_epi32(Vec a) {                 \
+    return PFX##_slli_epi32(a, N);                                             \
+  }                                                                            \
+  template <int N> static FORCE_INLINE Vec srli_epi32(Vec a) {                 \
+    return PFX##_srli_epi32(a, N);                                             \
+  }                                                                            \
+  template <int N> static FORCE_INLINE Vec srli_epi64(Vec a) {                 \
+    return PFX##_srli_epi64(a, N);                                             \
+  }                                                                            \
+  static FORCE_INLINE Vec shuffle_epi8(Vec a, Vec b) {                         \
+    return PFX##_shuffle_epi8(a, b);                                           \
+  }                                                                            \
+  static FORCE_INLINE Vec unpacklo_epi8(Vec a, Vec b) {                        \
+    return PFX##_unpacklo_epi8(a, b);                                          \
+  }                                                                            \
+  static FORCE_INLINE Vec unpackhi_epi8(Vec a, Vec b) {                        \
+    return PFX##_unpackhi_epi8(a, b);                                          \
+  }
+
+#define FPNGE_DEFINE_SIMD_VECMASK(VEC, PFX)                                    \
+  static FORCE_INLINE Vec cmpeq_epi8(Vec a, Vec b) {                           \
+    return PFX##_cmpeq_epi8(a, b);                                             \
+  }                                                                            \
+  static FORCE_INLINE uint32_t movemask_epi8(Vec a) {                          \
+    return static_cast<uint32_t>(PFX##_movemask_epi8(a));                      \
+  }                                                                            \
+  static FORCE_INLINE Vec blendv_epi8(Vec a, Vec b, Vec mask) {                \
+    return PFX##_blendv_epi8(a, b, mask);                                      \
+  }
+
+#define FPNGE_DEFINE_SIMD_VARSHIFT(VEC, PFX)                                   \
+  static FORCE_INLINE Vec sllv_epi32(Vec a, Vec count) {                       \
+    return PFX##_sllv_epi32(a, count);                                         \
+  }                                                                            \
+  static FORCE_INLINE Vec srlv_epi64(Vec a, Vec count) {                       \
+    return PFX##_srlv_epi64(a, count);                                         \
+  }
+
+template <> struct Simd<16> {
+  enum : size_t { kWidth = 16 };
+  enum : uint32_t { kMask = 0xffffU };
+  FPNGE_DEFINE_SIMD_COMMON(__m128i, _mm, si128)
+  FPNGE_DEFINE_SIMD_VECMASK(__m128i, _mm)
+  static FORCE_INLINE Vec set1_epi64(long long v) {
+    return _mm_set1_epi64x(v);
+  }
+  static FORCE_INLINE Vec bcast128(__m128i v) { return v; }
+  static FORCE_INLINE Vec zext128(__m128i v) { return v; }
+  static FORCE_INLINE Vec int2vec(int v) { return _mm_cvtsi32_si128(v); }
+};
+
 #if FPNGE_AVX2
-#define MM(f) _mm256_##f
-#define MMSI(f) _mm256_##f##_si256
-#define MIVEC __m256i
-#define BCAST128 _mm256_broadcastsi128_si256
-// workaround for compilers not supporting _mm256_zextsi128_si256
+template <> struct Simd<32> {
+  enum : size_t { kWidth = 32 };
+  enum : uint32_t { kMask = 0xffffffffU };
+  FPNGE_DEFINE_SIMD_COMMON(__m256i, _mm256, si256)
+  FPNGE_DEFINE_SIMD_VECMASK(__m256i, _mm256)
+  FPNGE_DEFINE_SIMD_VARSHIFT(__m256i, _mm256)
+  static FORCE_INLINE Vec set1_epi64(long long v) {
+    return _mm256_set1_epi64x(v);
+  }
+  static FORCE_INLINE Vec bcast128(__m128i v) {
+    return _mm256_broadcastsi128_si256(v);
+  }
+  static FORCE_INLINE Vec zext128(__m128i v) {
+    // workaround for compilers not supporting _mm256_zextsi128_si256
 #if (defined(__clang__) && __clang_major__ >= 5 &&                             \
      (!defined(__APPLE__) || __clang_major__ >= 7)) ||                         \
     (defined(__GNUC__) && __GNUC__ >= 10) ||                                   \
     (defined(_MSC_VER) && _MSC_VER >= 1910)
-#define ZEXT128(v) _mm256_zextsi128_si256(v)
+    return _mm256_zextsi128_si256(v);
 #elif defined(__OPTIMIZE__)
-// technically incorrect, but should work fine most of the time
-#define ZEXT128(v) _mm256_castsi128_si256(v)
+    // technically incorrect, but should work fine most of the time
+    return _mm256_castsi128_si256(v);
 #else
-// _mm256_insert_epi32 is unavailable on MSVC 19.0, so prefer the following
-#define ZEXT128(v) _mm256_inserti128_si256(_mm256_setzero_si256(), (v), 0)
+    // _mm256_insert_epi32 is unavailable on MSVC 19.0, so prefer the following
+    return _mm256_inserti128_si256(_mm256_setzero_si256(), v, 0);
 #endif
-#define INT2VEC(v) ZEXT128(_mm_cvtsi32_si128(v))
-#define SIMD_WIDTH 32
-#define SIMD_MASK 0xffffffffU
-#else
-#define MM(f) _mm_##f
-#define MMSI(f) _mm_##f##_si128
-#define MIVEC __m128i
-#define BCAST128(v) (v)
-#define ZEXT128(v) (v)
-#define INT2VEC _mm_cvtsi32_si128
-#define SIMD_WIDTH 16
-#define SIMD_MASK 0xffffU
+  }
+  static FORCE_INLINE Vec int2vec(int v) {
+    return zext128(_mm_cvtsi32_si128(v));
+  }
+};
 #endif
 
-namespace {
+#undef FPNGE_DEFINE_SIMD_COMMON
+#undef FPNGE_DEFINE_SIMD_VECMASK
+#undef FPNGE_DEFINE_SIMD_VARSHIFT
+
+#if FPNGE_AVX2
+constexpr size_t kSimdWidth = 32;
+#else
+constexpr size_t kSimdWidth = 16;
+#endif
+using DefaultSimd = Simd<kSimdWidth>;
+using Vec = DefaultSimd::Vec;
 
 alignas(16) constexpr uint8_t kBitReverseNibbleLookup[16] = {
     0b0000, 0b1000, 0b0100, 0b1100, 0b0010, 0b1010, 0b0110, 0b1110,
@@ -681,7 +828,7 @@ static void UpdateAdler32(uint32_t &s1, uint32_t &s2, uint8_t byte) {
   s2 %= kAdler32Mod;
 }
 
-static uint32_t hadd(MIVEC v) {
+static uint32_t hadd(Vec v) {
   auto sum =
 #if FPNGE_AVX2
       _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
@@ -694,56 +841,57 @@ static uint32_t hadd(MIVEC v) {
 }
 
 template <size_t predictor>
-static FORCE_INLINE MIVEC PredictVec(const unsigned char *current_buf,
-                                     const unsigned char *top_buf,
-                                     const unsigned char *left_buf,
-                                     const unsigned char *topleft_buf,
-                                     size_t offset) {
-  auto data = MMSI(load)((MIVEC *)(current_buf + offset));
+static FORCE_INLINE Vec PredictVec(const unsigned char *current_buf,
+                                   const unsigned char *top_buf,
+                                   const unsigned char *left_buf,
+                                   const unsigned char *topleft_buf,
+                                   size_t offset) {
+  using S = DefaultSimd;
+  auto data = S::load(current_buf + offset);
   if (predictor == 0) {
     return data;
   } else if (predictor == 1) {
-    auto pred = MMSI(loadu)((MIVEC *)(left_buf + offset));
-    return MM(sub_epi8)(data, pred);
+    auto pred = S::loadu(left_buf + offset);
+    return S::sub_epi8(data, pred);
   } else if (predictor == 2) {
-    auto pred = MMSI(load)((MIVEC *)(top_buf + offset));
-    return MM(sub_epi8)(data, pred);
+    auto pred = S::load(top_buf + offset);
+    return S::sub_epi8(data, pred);
   } else if (predictor == 3) {
-    auto left = MMSI(loadu)((MIVEC *)(left_buf + offset));
-    auto top = MMSI(load)((MIVEC *)(top_buf + offset));
-    auto pred = MM(sub_epi8)(MM(add_epi8)(top, left), MM(avg_epu8)(top, left));
-    return MM(sub_epi8)(data, pred);
+    auto left = S::loadu(left_buf + offset);
+    auto top = S::load(top_buf + offset);
+    auto pred = S::sub_epi8(S::add_epi8(top, left), S::avg_epu8(top, left));
+    return S::sub_epi8(data, pred);
   } else {
-    auto left = MMSI(loadu)((MIVEC *)(left_buf + offset));
-    auto top = MMSI(load)((MIVEC *)(top_buf + offset));
-    auto c = MMSI(loadu)((MIVEC *)(topleft_buf + offset));
+    auto left = S::loadu(left_buf + offset);
+    auto top = S::load(top_buf + offset);
+    auto c = S::loadu(topleft_buf + offset);
 
-    auto a = MM(min_epu8)(left, top);
-    auto b = MM(max_epu8)(left, top);
+    auto a = S::min_epu8(left, top);
+    auto b = S::max_epu8(left, top);
 
-    auto pa = MM(subs_epu8)(b, c);
-    auto pb = MM(subs_epu8)(c, a);
+    auto pa = S::subs_epu8(b, c);
+    auto pb = S::subs_epu8(c, a);
 
-    auto min_pab = MM(min_epu8)(pa, pb);
-    auto pc = MM(sub_epi8)(MM(max_epu8)(pa, pb), min_pab);
+    auto min_pab = S::min_epu8(pa, pb);
+    auto pc = S::sub_epi8(S::max_epu8(pa, pb), min_pab);
 
-    auto min_pabc = MM(min_epu8)(min_pab, pc);
-    auto use_a = MM(cmpeq_epi8)(min_pabc, pa);
-    auto use_b = MM(cmpeq_epi8)(min_pabc, pb);
+    auto min_pabc = S::min_epu8(min_pab, pc);
+    auto use_a = S::cmpeq_epi8(min_pabc, pa);
+    auto use_b = S::cmpeq_epi8(min_pabc, pb);
 
-    auto pred = MM(blendv_epi8)(MM(blendv_epi8)(c, b, use_b), a, use_a);
-    return MM(sub_epi8)(data, pred);
+    auto pred = S::blendv_epi8(S::blendv_epi8(c, b, use_b), a, use_a);
+    return S::sub_epi8(data, pred);
   }
 }
 
-alignas(SIMD_WIDTH) constexpr int32_t _kMaskVec[] = {0,  0,  0,  0,
-#if SIMD_WIDTH == 32
+alignas(kSimdWidth) constexpr int32_t _kMaskVec[] = {0,  0,  0,  0,
+#if FPNGE_AVX2
                                                      0,  0,  0,  0,
                                                      -1, -1, -1, -1,
 #endif
                                                      -1, -1, -1, -1};
 static const uint8_t *kMaskVec =
-    reinterpret_cast<const uint8_t *>(_kMaskVec) + SIMD_WIDTH;
+    reinterpret_cast<const uint8_t *>(_kMaskVec) + kSimdWidth;
 
 template <size_t predictor, typename CB_FULL, typename CB_PARTIAL,
           typename CB_ADL, typename CB_RLE>
@@ -752,20 +900,20 @@ ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
            const unsigned char *top_buf, const unsigned char *left_buf,
            const unsigned char *topleft_buf, CB_FULL &&cb_full,
            CB_PARTIAL &&cb_partial, CB_ADL &&cb_adl, CB_RLE &&cb_rle) {
+  using S = DefaultSimd;
   size_t run = 0;
   size_t i = 0;
-  for (; i + SIMD_WIDTH <= bytes_per_line; i += SIMD_WIDTH) {
+  for (; i + S::kWidth <= bytes_per_line; i += S::kWidth) {
     auto pdata = PredictVec<predictor>(current_row_buf, top_buf, left_buf,
                                        topleft_buf, i);
-    uint32_t pdatais0 =
-        MM(movemask_epi8)(MM(cmpeq_epi8)(pdata, MMSI(setzero)()));
-    if (pdatais0 == SIMD_MASK) {
-      run += SIMD_WIDTH;
+    uint32_t pdatais0 = S::movemask_epi8(S::cmpeq_epi8(pdata, S::setzero()));
+    if (pdatais0 == S::kMask) {
+      run += S::kWidth;
 #if FPNGE_AVX2
     } else if ((pdatais0 & 0xFFFFu) == 0xFFFFu) {
       cb_rle(run + 16);
       run = 0;
-      cb_partial(ZEXT128(_mm256_extracti128_si256(pdata, 1)), 16);
+      cb_partial(S::zext128(_mm256_extracti128_si256(pdata, 1)), 16);
     } else if ((pdatais0 >> 16) == 0xFFFFu) {
       if (run != 0) {
         cb_rle(run);
@@ -780,14 +928,13 @@ ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
       }
       cb_full(pdata);
     }
-    cb_adl(pdata, SIMD_WIDTH, i);
+    cb_adl(pdata, S::kWidth, i);
   }
   size_t bytes_remaining = bytes_per_line - i;
   if (bytes_remaining) {
     auto pdata = PredictVec<predictor>(current_row_buf, top_buf, left_buf,
                                        topleft_buf, i);
-    uint32_t pdatais0 =
-        MM(movemask_epi8)(MM(cmpeq_epi8)(pdata, MMSI(setzero)()));
+    uint32_t pdatais0 = S::movemask_epi8(S::cmpeq_epi8(pdata, S::setzero()));
     for (size_t off = 0; off < bytes_remaining; off += 16) {
       size_t len = std::min<size_t>(16, bytes_remaining - off);
       uint32_t mask = (1u << len) - 1;
@@ -800,7 +947,7 @@ ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
         }
 #if FPNGE_AVX2
         cb_partial(off == 0 ? pdata
-                            : ZEXT128(_mm256_extracti128_si256(pdata, 1)),
+                            : S::zext128(_mm256_extracti128_si256(pdata, 1)),
                    len);
 #else
         cb_partial(pdata, len);
@@ -866,24 +1013,24 @@ template <typename CB> static void ForAllRLESymbols(size_t length, CB &&cb) {
 }
 
 template <bool is_partial>
-static FORCE_INLINE void
-AddSavedCost(MIVEC bytes, size_t bytes_in_vec, MIVEC first16_saved_v,
-             MIVEC last16_saved_rev_v, MIVEC &saved_direct,
-             size_t &non_rle_bytes) {
-  MIVEC maskv = is_partial ? MMSI(loadu)((MIVEC *)(kMaskVec - bytes_in_vec))
-                           : MMSI(setzero)();
-  auto idx_lo = MM(adds_epu8)(bytes, MM(set1_epi8)(0x70));
+static FORCE_INLINE void AddSavedCost(Vec bytes, size_t bytes_in_vec,
+                                      Vec first16_saved_v,
+                                      Vec last16_saved_rev_v, Vec &saved_direct,
+                                      size_t &non_rle_bytes) {
+  using S = DefaultSimd;
+  Vec maskv =
+      is_partial ? S::loadu(kMaskVec - bytes_in_vec) : S::setzero();
+  auto idx_lo = S::adds_epu8(bytes, S::set1_epi8(0x70));
   auto idx_hi =
-      MM(adds_epu8)(MMSI(xor)(bytes, MM(set1_epi8)(-1)), MM(set1_epi8)(0x70));
+      S::adds_epu8(S::bit_xor(bytes, S::set1_epi8(-1)), S::set1_epi8(0x70));
   if (is_partial) {
-    idx_lo = MMSI(or)(idx_lo, maskv);
-    idx_hi = MMSI(or)(idx_hi, maskv);
+    idx_lo = S::bit_or(idx_lo, maskv);
+    idx_hi = S::bit_or(idx_hi, maskv);
   }
-  auto saved = MMSI(or)(MM(shuffle_epi8)(first16_saved_v, idx_lo),
-                        MM(shuffle_epi8)(last16_saved_rev_v, idx_hi));
-  saved_direct =
-      MM(add_epi32)(saved_direct, MM(sad_epu8)(saved, MMSI(setzero)()));
-  non_rle_bytes += is_partial ? bytes_in_vec : SIMD_WIDTH;
+  auto saved = S::bit_or(S::shuffle_epi8(first16_saved_v, idx_lo),
+                         S::shuffle_epi8(last16_saved_rev_v, idx_hi));
+  saved_direct = S::add_epi32(saved_direct, S::sad_epu8(saved, S::setzero()));
+  non_rle_bytes += is_partial ? bytes_in_vec : S::kWidth;
 }
 
 template <size_t pred, bool store_pred>
@@ -892,18 +1039,19 @@ TryPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
              const unsigned char *top_buf, const unsigned char *left_buf,
              const unsigned char *topleft_buf, unsigned char *predicted_data,
              const HuffmanTable &table, size_t &best_cost, uint8_t &predictor) {
+  using S = DefaultSimd;
   size_t cost_rle = 0;
   size_t non_rle_bytes = 0;
-  MIVEC saved_direct = MMSI(setzero)();
+  Vec saved_direct = S::setzero();
   const auto first16_saved_v =
-      BCAST128(_mm_load_si128((const __m128i *)table.first16_saved_nbits));
+      S::bcast128(_mm_load_si128((const __m128i *)table.first16_saved_nbits));
   const auto last16_saved_rev_v =
-      BCAST128(_mm_load_si128((const __m128i *)table.last16_saved_nbits_rev));
-  auto cost_full_cb = [&](const MIVEC bytes) FORCE_INLINE_LAMBDA {
-    AddSavedCost<false>(bytes, SIMD_WIDTH, first16_saved_v, last16_saved_rev_v,
+      S::bcast128(_mm_load_si128((const __m128i *)table.last16_saved_nbits_rev));
+  auto cost_full_cb = [&](const Vec bytes) FORCE_INLINE_LAMBDA {
+    AddSavedCost<false>(bytes, S::kWidth, first16_saved_v, last16_saved_rev_v,
                         saved_direct, non_rle_bytes);
   };
-  auto cost_partial_cb = [&](const MIVEC bytes,
+  auto cost_partial_cb = [&](const Vec bytes,
                              const size_t bytes_in_vec) FORCE_INLINE_LAMBDA {
     AddSavedCost<true>(bytes, bytes_in_vec, first16_saved_v, last16_saved_rev_v,
                        saved_direct, non_rle_bytes);
@@ -918,14 +1066,14 @@ TryPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
     ProcessRow<pred>(
         bytes_per_line, current_row_buf, top_buf, left_buf, topleft_buf,
         cost_full_cb, cost_partial_cb,
-        [=](const MIVEC pdata, size_t, size_t i) {
-          MMSI(store)((MIVEC *)(predicted_data + i), pdata);
+        [=](const Vec pdata, size_t, size_t i) {
+          S::store(predicted_data + i, pdata);
         },
         rle_cost_cb);
   } else {
     ProcessRow<pred>(
         bytes_per_line, current_row_buf, top_buf, left_buf, topleft_buf,
-        cost_full_cb, cost_partial_cb, [](const MIVEC, size_t, size_t) {},
+        cost_full_cb, cost_partial_cb, [](const Vec, size_t, size_t) {},
         rle_cost_cb);
   }
   size_t cost = cost_rle + non_rle_bytes * HuffmanTable::kMidNBits -
@@ -936,61 +1084,67 @@ TryPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
   }
 }
 
-static FORCE_INLINE void PackBitsLong(MIVEC nbits, MIVEC bits_lo, MIVEC bits_hi,
-                                      uint32_t *nbits_a, uint64_t *bits_a) {
-  auto nbits0 = MM(unpacklo_epi8)(nbits, MMSI(setzero)());
-  auto nbits1 = MM(unpackhi_epi8)(nbits, MMSI(setzero)());
-  MIVEC bits0 = MM(unpacklo_epi8)(bits_lo, bits_hi);
-  MIVEC bits1 = MM(unpackhi_epi8)(bits_lo, bits_hi);
+template <size_t W = kSimdWidth>
+static FORCE_INLINE void
+PackBitsLong(typename Simd<W>::Vec nbits, typename Simd<W>::Vec bits_lo,
+             typename Simd<W>::Vec bits_hi, uint32_t *nbits_a,
+             uint64_t *bits_a) {
+  using S = Simd<W>;
+  auto nbits0 = S::unpacklo_epi8(nbits, S::setzero());
+  auto nbits1 = S::unpackhi_epi8(nbits, S::setzero());
+  typename S::Vec bits0 = S::unpacklo_epi8(bits_lo, bits_hi);
+  typename S::Vec bits1 = S::unpackhi_epi8(bits_lo, bits_hi);
 
   // 16 -> 32
-  auto nbits0_32_lo = MMSI(and)(nbits0, MM(set1_epi32)(0xFFFF));
-  auto nbits1_32_lo = MMSI(and)(nbits1, MM(set1_epi32)(0xFFFF));
+  auto nbits0_32_lo = S::bit_and(nbits0, S::set1_epi32(0xFFFF));
+  auto nbits1_32_lo = S::bit_and(nbits1, S::set1_epi32(0xFFFF));
 
-  auto bits0_32_lo = MMSI(and)(bits0, MM(set1_epi32)(0xFFFF));
-  auto bits1_32_lo = MMSI(and)(bits1, MM(set1_epi32)(0xFFFF));
+  auto bits0_32_lo = S::bit_and(bits0, S::set1_epi32(0xFFFF));
+  auto bits1_32_lo = S::bit_and(bits1, S::set1_epi32(0xFFFF));
 #if FPNGE_AVX2
-  auto bits0_32_hi = MM(sllv_epi32)(MM(srli_epi32)(bits0, 16), nbits0_32_lo);
-  auto bits1_32_hi = MM(sllv_epi32)(MM(srli_epi32)(bits1, 16), nbits1_32_lo);
+  auto bits0_32_hi =
+      S::sllv_epi32(S::template srli_epi32<16>(bits0), nbits0_32_lo);
+  auto bits1_32_hi =
+      S::sllv_epi32(S::template srli_epi32<16>(bits1), nbits1_32_lo);
 #else
   // emulate variable shift by abusing float exponents
   // this works because Huffman symbols are not allowed to exceed 15 bits, so
   // will fit within a float's mantissa and (number << 15) won't overflow when
   // converted back to a signed int
   auto bits0_32_hi =
-      _mm_castps_si128(MM(cvtepi32_ps)(MM(srli_epi32)(bits0, 16)));
+      _mm_castps_si128(_mm_cvtepi32_ps(_mm_srli_epi32(bits0, 16)));
   auto bits1_32_hi =
-      _mm_castps_si128(MM(cvtepi32_ps)(MM(srli_epi32)(bits1, 16)));
+      _mm_castps_si128(_mm_cvtepi32_ps(_mm_srli_epi32(bits1, 16)));
 
   // add shift amount to the exponent
-  bits0_32_hi = MM(add_epi32)(bits0_32_hi, MM(slli_epi32)(nbits0_32_lo, 23));
-  bits1_32_hi = MM(add_epi32)(bits1_32_hi, MM(slli_epi32)(nbits1_32_lo, 23));
+  bits0_32_hi = _mm_add_epi32(bits0_32_hi, _mm_slli_epi32(nbits0_32_lo, 23));
+  bits1_32_hi = _mm_add_epi32(bits1_32_hi, _mm_slli_epi32(nbits1_32_lo, 23));
 
-  bits0_32_hi = MM(cvtps_epi32)(_mm_castsi128_ps(bits0_32_hi));
-  bits1_32_hi = MM(cvtps_epi32)(_mm_castsi128_ps(bits1_32_hi));
+  bits0_32_hi = _mm_cvtps_epi32(_mm_castsi128_ps(bits0_32_hi));
+  bits1_32_hi = _mm_cvtps_epi32(_mm_castsi128_ps(bits1_32_hi));
 #endif
 
-  nbits0 = MM(madd_epi16)(nbits0, MM(set1_epi16)(1));
-  nbits1 = MM(madd_epi16)(nbits1, MM(set1_epi16)(1));
-  auto bits0_32 = MMSI(or)(bits0_32_lo, bits0_32_hi);
-  auto bits1_32 = MMSI(or)(bits1_32_lo, bits1_32_hi);
+  nbits0 = S::madd_epi16(nbits0, S::set1_epi16(1));
+  nbits1 = S::madd_epi16(nbits1, S::set1_epi16(1));
+  auto bits0_32 = S::bit_or(bits0_32_lo, bits0_32_hi);
+  auto bits1_32 = S::bit_or(bits1_32_lo, bits1_32_hi);
 
   // 32 -> 64
 #if FPNGE_AVX2
-  auto nbits_inv0_64_lo = MM(subs_epu8)(MM(set1_epi64x)(32), nbits0);
-  auto nbits_inv1_64_lo = MM(subs_epu8)(MM(set1_epi64x)(32), nbits1);
-  bits0 = MM(sllv_epi32)(bits0_32, nbits_inv0_64_lo);
-  bits1 = MM(sllv_epi32)(bits1_32, nbits_inv1_64_lo);
-  bits0 = MM(srlv_epi64)(bits0, nbits_inv0_64_lo);
-  bits1 = MM(srlv_epi64)(bits1, nbits_inv1_64_lo);
+  auto nbits_inv0_64_lo = S::subs_epu8(S::set1_epi64(32), nbits0);
+  auto nbits_inv1_64_lo = S::subs_epu8(S::set1_epi64(32), nbits1);
+  bits0 = S::sllv_epi32(bits0_32, nbits_inv0_64_lo);
+  bits1 = S::sllv_epi32(bits1_32, nbits_inv1_64_lo);
+  bits0 = S::srlv_epi64(bits0, nbits_inv0_64_lo);
+  bits1 = S::srlv_epi64(bits1, nbits_inv1_64_lo);
 #else
-  auto nbits0_64_lo = MMSI(and)(nbits0, MM(set1_epi64x)(0xFFFFFFFF));
-  auto nbits1_64_lo = MMSI(and)(nbits1, MM(set1_epi64x)(0xFFFFFFFF));
+  auto nbits0_64_lo = _mm_and_si128(nbits0, _mm_set1_epi64x(0xFFFFFFFF));
+  auto nbits1_64_lo = _mm_and_si128(nbits1, _mm_set1_epi64x(0xFFFFFFFF));
   // just do two shifts for SSE variant
-  auto bits0_64_lo = MMSI(and)(bits0_32, MM(set1_epi64x)(0xFFFFFFFF));
-  auto bits1_64_lo = MMSI(and)(bits1_32, MM(set1_epi64x)(0xFFFFFFFF));
-  auto bits0_64_hi = MM(srli_epi64)(bits0_32, 32);
-  auto bits1_64_hi = MM(srli_epi64)(bits1_32, 32);
+  auto bits0_64_lo = _mm_and_si128(bits0_32, _mm_set1_epi64x(0xFFFFFFFF));
+  auto bits1_64_lo = _mm_and_si128(bits1_32, _mm_set1_epi64x(0xFFFFFFFF));
+  auto bits0_64_hi = _mm_srli_epi64(bits0_32, 32);
+  auto bits1_64_hi = _mm_srli_epi64(bits1_32, 32);
 
   bits0_64_hi = _mm_blend_epi16(
       _mm_sll_epi64(bits0_64_hi, nbits0_64_lo),
@@ -1003,26 +1157,28 @@ static FORCE_INLINE void PackBitsLong(MIVEC nbits, MIVEC bits_lo, MIVEC bits_hi,
                     _mm_unpackhi_epi64(nbits1_64_lo, nbits1_64_lo)),
       0xf0);
 
-  bits0 = MMSI(or)(bits0_64_lo, bits0_64_hi);
-  bits1 = MMSI(or)(bits1_64_lo, bits1_64_hi);
+  bits0 = _mm_or_si128(bits0_64_lo, bits0_64_hi);
+  bits1 = _mm_or_si128(bits1_64_lo, bits1_64_hi);
 #endif
 
-  auto bit_count = MM(maddubs_epi16)(nbits, MM(set1_epi8)(1));
-  auto nbits01 = MM(madd_epi16)(bit_count, MM(set1_epi16)(1));
+  auto bit_count = S::maddubs_epi16(nbits, S::set1_epi8(1));
+  auto nbits01 = S::madd_epi16(bit_count, S::set1_epi16(1));
 
   // nbits_a <= 48 as we have at most 12 bits per symbol, so the call to the
   // writer is safe.
-  MMSI(store)((MIVEC *)nbits_a, nbits01);
-  MMSI(store)((MIVEC *)bits_a, bits0);
-  MMSI(store)((MIVEC *)bits_a + 1, bits1);
+  S::store(nbits_a, nbits01);
+  S::store(bits_a, bits0);
+  S::store(reinterpret_cast<typename S::Vec *>(bits_a) + 1, bits1);
 }
 
-static FORCE_INLINE void WriteBitsLong(MIVEC nbits, MIVEC bits_lo,
-                                       MIVEC bits_hi, size_t bytes_in_vec,
-                                       BitWriter &writer) {
-  alignas(SIMD_WIDTH) uint32_t nbits_a[SIMD_WIDTH / 4];
-  alignas(SIMD_WIDTH) uint64_t bits_a[SIMD_WIDTH / 4];
-  PackBitsLong(nbits, bits_lo, bits_hi, nbits_a, bits_a);
+template <size_t W = kSimdWidth>
+static FORCE_INLINE void
+WriteBitsLong(typename Simd<W>::Vec nbits, typename Simd<W>::Vec bits_lo,
+              typename Simd<W>::Vec bits_hi, size_t bytes_in_vec,
+              BitWriter &writer) {
+  alignas(W) uint32_t nbits_a[W / 4];
+  alignas(W) uint64_t bits_a[W / 4];
+  PackBitsLong<W>(nbits, bits_lo, bits_hi, nbits_a, bits_a);
 
 #if FPNGE_AVX2
   constexpr uint8_t kPerm[] = {0, 1, 4, 5, 2, 3, 6, 7};
@@ -1037,60 +1193,62 @@ static FORCE_INLINE void WriteBitsLong(MIVEC nbits, MIVEC bits_lo,
 }
 
 // as above, but where nbits <= 8, so we can ignore bits_hi
-static FORCE_INLINE void PackBitsShort(MIVEC nbits, MIVEC bits,
+template <size_t W = kSimdWidth>
+static FORCE_INLINE void PackBitsShort(typename Simd<W>::Vec nbits,
+                                       typename Simd<W>::Vec bits,
                                        uint64_t *nbits_a, uint64_t *bits_a) {
-  auto bit_count = MM(sad_epu8)(nbits, MMSI(setzero)());
-  MMSI(store)((MIVEC *)nbits_a, bit_count);
+  using S = Simd<W>;
+  auto bit_count = S::sad_epu8(nbits, S::setzero());
+  S::store(nbits_a, bit_count);
 
   // 8 -> 16
-  auto prod = MM(slli_epi16)(
-      MM(shuffle_epi8)(BCAST128(_mm_set_epi32(
-                           //  since we can't handle 8 bits, we'll under-shift
-                           //  it and do an extra shift later on
-                           -1, 0xffffff80, 0x40201008, 0x040201ff)),
-                       nbits),
-      8);
+  auto prod = S::template slli_epi16<8>(S::shuffle_epi8(
+      S::bcast128(_mm_set_epi32(
+          //  since we can't handle 8 bits, we'll under-shift
+          //  it and do an extra shift later on
+          -1, 0xffffff80, 0x40201008, 0x040201ff)),
+      nbits));
   auto bits_hi =
-      MM(mulhi_epu16)(MMSI(andnot)(MM(set1_epi16)(0xff), bits), prod);
-  bits_hi = MM(add_epi16)(bits_hi, bits_hi); // fix under-shifting
-  bits = MMSI(or)(MMSI(and)(bits, MM(set1_epi16)(0xff)), bits_hi);
-  nbits = MM(maddubs_epi16)(nbits, MM(set1_epi8)(1));
+      S::mulhi_epu16(S::bit_andnot(S::set1_epi16(0xff), bits), prod);
+  bits_hi = S::add_epi16(bits_hi, bits_hi); // fix under-shifting
+  bits = S::bit_or(S::bit_and(bits, S::set1_epi16(0xff)), bits_hi);
+  nbits = S::maddubs_epi16(nbits, S::set1_epi8(1));
 
   // 16 -> 32
-  auto nbits_32_lo = MMSI(and)(nbits, MM(set1_epi32)(0xFFFF));
-  auto bits_32_lo = MMSI(and)(bits, MM(set1_epi32)(0xFFFF));
-  auto bits_32_hi = MM(srli_epi32)(bits, 16);
+  auto nbits_32_lo = S::bit_and(nbits, S::set1_epi32(0xFFFF));
+  auto bits_32_lo = S::bit_and(bits, S::set1_epi32(0xFFFF));
+  auto bits_32_hi = S::template srli_epi32<16>(bits);
 #if FPNGE_AVX2
-  bits_32_hi = MM(sllv_epi32)(bits_32_hi, nbits_32_lo);
+  bits_32_hi = S::sllv_epi32(bits_32_hi, nbits_32_lo);
 #else
   // need to avoid overflow when converting float -> int, because it converts to
   // a signed int; do this by offsetting the shift by 1
-  nbits_32_lo = MM(add_epi16)(nbits_32_lo, MM(set1_epi32)(0xFFFF));
-  bits_32_hi = _mm_castps_si128(MM(cvtepi32_ps)(bits_32_hi));
-  bits_32_hi = MM(add_epi32)(bits_32_hi, MM(slli_epi32)(nbits_32_lo, 23));
-  bits_32_hi = MM(cvtps_epi32)(_mm_castsi128_ps(bits_32_hi));
-  bits_32_hi = MM(add_epi32)(bits_32_hi, bits_32_hi); // fix under-shifting
+  nbits_32_lo = _mm_add_epi16(nbits_32_lo, _mm_set1_epi32(0xFFFF));
+  bits_32_hi = _mm_castps_si128(_mm_cvtepi32_ps(bits_32_hi));
+  bits_32_hi = _mm_add_epi32(bits_32_hi, _mm_slli_epi32(nbits_32_lo, 23));
+  bits_32_hi = _mm_cvtps_epi32(_mm_castsi128_ps(bits_32_hi));
+  bits_32_hi = _mm_add_epi32(bits_32_hi, bits_32_hi); // fix under-shifting
 #endif
-  nbits = MM(madd_epi16)(nbits, MM(set1_epi16)(1));
-  bits = MMSI(or)(bits_32_lo, bits_32_hi);
+  nbits = S::madd_epi16(nbits, S::set1_epi16(1));
+  bits = S::bit_or(bits_32_lo, bits_32_hi);
 
   // 32 -> 64
 #if FPNGE_AVX2
-  auto nbits_inv_64_lo = MM(subs_epu8)(MM(set1_epi64x)(32), nbits);
-  bits = MM(sllv_epi32)(bits, nbits_inv_64_lo);
-  bits = MM(srlv_epi64)(bits, nbits_inv_64_lo);
+  auto nbits_inv_64_lo = S::subs_epu8(S::set1_epi64(32), nbits);
+  bits = S::sllv_epi32(bits, nbits_inv_64_lo);
+  bits = S::srlv_epi64(bits, nbits_inv_64_lo);
 #else
-  auto nbits_64_lo = MMSI(and)(nbits, MM(set1_epi64x)(0xFFFFFFFF));
-  auto bits_64_lo = MMSI(and)(bits, MM(set1_epi64x)(0xFFFFFFFF));
-  auto bits_64_hi = MM(srli_epi64)(bits, 32);
+  auto nbits_64_lo = _mm_and_si128(nbits, _mm_set1_epi64x(0xFFFFFFFF));
+  auto bits_64_lo = _mm_and_si128(bits, _mm_set1_epi64x(0xFFFFFFFF));
+  auto bits_64_hi = _mm_srli_epi64(bits, 32);
   bits_64_hi = _mm_blend_epi16(
       _mm_sll_epi64(bits_64_hi, nbits_64_lo),
       _mm_sll_epi64(bits_64_hi, _mm_unpackhi_epi64(nbits_64_lo, nbits_64_lo)),
       0xf0);
-  bits = MMSI(or)(bits_64_lo, bits_64_hi);
+  bits = _mm_or_si128(bits_64_lo, bits_64_hi);
 #endif
 
-  MMSI(store)((MIVEC *)bits_a, bits);
+  S::store(bits_a, bits);
 }
 
 static FORCE_INLINE void EmitShortChunk(uint32_t count, uint64_t bits64,
@@ -1104,12 +1262,14 @@ static FORCE_INLINE void EmitShortChunk(uint32_t count, uint64_t bits64,
   writer.Write(count, bits64);
 }
 
-static FORCE_INLINE void WriteBitsShort(MIVEC nbits, MIVEC bits,
+template <size_t W = kSimdWidth>
+static FORCE_INLINE void WriteBitsShort(typename Simd<W>::Vec nbits,
+                                        typename Simd<W>::Vec bits,
                                         size_t bytes_in_vec,
                                         BitWriter &writer) {
-  alignas(SIMD_WIDTH) uint64_t nbits_a[SIMD_WIDTH / 8];
-  alignas(SIMD_WIDTH) uint64_t bits_a[SIMD_WIDTH / 8];
-  PackBitsShort(nbits, bits, nbits_a, bits_a);
+  alignas(W) uint64_t nbits_a[W / 8];
+  alignas(W) uint64_t bits_a[W / 8];
+  PackBitsShort<W>(nbits, bits, nbits_a, bits_a);
 
   const size_t nchunks = (bytes_in_vec + 7) >> 3;
   for (size_t ii = 0; ii < nchunks; ii++) {
@@ -1117,18 +1277,19 @@ static FORCE_INLINE void WriteBitsShort(MIVEC nbits, MIVEC bits,
   }
 }
 
-static FORCE_INLINE void AddApproxCost(MIVEC &total, MIVEC pdata,
-                                       MIVEC bit_costs) {
-  auto approx_sym = MM(min_epu8)(MM(abs_epi8)(pdata), MM(set1_epi8)(15));
-  auto cost = MM(shuffle_epi8)(bit_costs, approx_sym);
-  total = MM(add_epi64)(total, MM(sad_epu8)(cost, MMSI(setzero)()));
+static FORCE_INLINE void AddApproxCost(Vec &total, Vec pdata, Vec bit_costs) {
+  using S = DefaultSimd;
+  auto approx_sym = S::min_epu8(S::abs_epi8(pdata), S::set1_epi8(15));
+  auto cost = S::shuffle_epi8(bit_costs, approx_sym);
+  total = S::add_epi64(total, S::sad_epu8(cost, S::setzero()));
 }
-static FORCE_INLINE void AddApproxCost(MIVEC &total, MIVEC pdata,
-                                       MIVEC bit_costs, MIVEC maskv) {
-  auto approx_sym = MM(min_epu8)(MM(abs_epi8)(pdata), MM(set1_epi8)(15));
-  auto cost = MM(shuffle_epi8)(bit_costs, approx_sym);
-  auto cost_mask = MMSI(and)(maskv, cost);
-  total = MM(add_epi64)(total, MM(sad_epu8)(cost, cost_mask));
+static FORCE_INLINE void AddApproxCost(Vec &total, Vec pdata, Vec bit_costs,
+                                       Vec maskv) {
+  using S = DefaultSimd;
+  auto approx_sym = S::min_epu8(S::abs_epi8(pdata), S::set1_epi8(15));
+  auto cost = S::shuffle_epi8(bit_costs, approx_sym);
+  auto cost_mask = S::bit_and(maskv, cost);
+  total = S::add_epi64(total, S::sad_epu8(cost, cost_mask));
 }
 
 static uint8_t
@@ -1136,19 +1297,21 @@ SelectPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
                 const unsigned char *top_buf, const unsigned char *left_buf,
                 const unsigned char *topleft_buf, unsigned char *paeth_data,
                 const HuffmanTable &table, const struct FPNGEOptions *options) {
+  using S = DefaultSimd;
   if (options->predictor <= 4) {
     return options->predictor;
   }
   if (options->predictor == FPNGE_PREDICTOR_APPROX) {
-    auto bit_costs = BCAST128(_mm_load_si128((__m128i *)(table.approx_nbits)));
+    auto bit_costs =
+        S::bcast128(_mm_load_si128((__m128i *)(table.approx_nbits)));
     size_t i = 0;
-    auto cost1 = MMSI(setzero)();
-    auto cost2 = MMSI(setzero)();
-    auto cost3 = MMSI(setzero)();
-    auto cost4 = MMSI(setzero)();
-    MIVEC pdata;
+    auto cost1 = S::setzero();
+    auto cost2 = S::setzero();
+    auto cost3 = S::setzero();
+    auto cost4 = S::setzero();
+    Vec pdata;
 
-    for (; i + SIMD_WIDTH <= bytes_per_line; i += SIMD_WIDTH) {
+    for (; i + S::kWidth <= bytes_per_line; i += S::kWidth) {
       pdata =
           PredictVec<1>(current_row_buf, top_buf, left_buf, topleft_buf, i);
       AddApproxCost(cost1, pdata, bit_costs);
@@ -1164,13 +1327,13 @@ SelectPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
       pdata =
           PredictVec<4>(current_row_buf, top_buf, left_buf, topleft_buf, i);
       AddApproxCost(cost4, pdata, bit_costs);
-      MMSI(store)((MIVEC *)(paeth_data + i), pdata);
+      S::store(paeth_data + i, pdata);
     }
 
     size_t bytes_remaining =
         bytes_per_line ^ i; // equivalent to `bytes_per_line - i`
     if (bytes_remaining) {
-      auto maskv = MMSI(loadu)((MIVEC *)(kMaskVec - bytes_remaining));
+      auto maskv = S::loadu(kMaskVec - bytes_remaining);
 
       pdata =
           PredictVec<1>(current_row_buf, top_buf, left_buf, topleft_buf, i);
@@ -1187,12 +1350,12 @@ SelectPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
       pdata =
           PredictVec<4>(current_row_buf, top_buf, left_buf, topleft_buf, i);
       AddApproxCost(cost4, pdata, bit_costs, maskv);
-      MMSI(store)((MIVEC *)(paeth_data + i), pdata);
+      S::store(paeth_data + i, pdata);
     }
 
     uint8_t predictor = 1;
     size_t best_cost = hadd(cost1);
-    auto test_cost = [&](MIVEC costv, uint8_t pred) {
+    auto test_cost = [&](Vec costv, uint8_t pred) {
       size_t cost = hadd(costv);
       if (cost < best_cost) {
         best_cost = cost;
@@ -1223,82 +1386,87 @@ SelectPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
   return predictor;
 }
 
-struct EncodeLuts {
-  MIVEC first16_nbits, last16_nbits_rev;
-  MIVEC first16_bits, last16_bits_rev;
-  MIVEC mid_lowbits, bitrev;
+template <size_t W = kSimdWidth> struct EncodeLuts {
+  using S = Simd<W>;
+  using V = typename S::Vec;
+  V first16_nbits, last16_nbits_rev;
+  V first16_bits, last16_bits_rev;
+  V mid_lowbits, bitrev;
 
   explicit FORCE_INLINE EncodeLuts(const HuffmanTable &table)
       : first16_nbits(
-            BCAST128(_mm_load_si128((const __m128i *)table.first16_nbits))),
-        last16_nbits_rev(
-            BCAST128(_mm_load_si128((const __m128i *)table.last16_nbits_rev))),
+            S::bcast128(_mm_load_si128((const __m128i *)table.first16_nbits))),
+        last16_nbits_rev(S::bcast128(
+            _mm_load_si128((const __m128i *)table.last16_nbits_rev))),
         first16_bits(
-            BCAST128(_mm_load_si128((const __m128i *)table.first16_bits))),
-        last16_bits_rev(
-            BCAST128(_mm_load_si128((const __m128i *)table.last16_bits_rev))),
+            S::bcast128(_mm_load_si128((const __m128i *)table.first16_bits))),
+        last16_bits_rev(S::bcast128(
+            _mm_load_si128((const __m128i *)table.last16_bits_rev))),
         mid_lowbits(
-            BCAST128(_mm_load_si128((const __m128i *)table.mid_lowbits))),
-        bitrev(BCAST128(
+            S::bcast128(_mm_load_si128((const __m128i *)table.mid_lowbits))),
+        bitrev(S::bcast128(
             _mm_load_si128((const __m128i *)kBitReverseNibbleLookup))) {}
 };
 
-template <bool is_partial>
-static FORCE_INLINE bool LookupHuffman(MIVEC bytes, size_t bytes_in_vec,
-                                       const EncodeLuts &luts, MIVEC &nbits,
-                                       MIVEC &bits_lo, MIVEC &bits_hi) {
-  MIVEC maskv = is_partial ? MMSI(loadu)((MIVEC *)(kMaskVec - bytes_in_vec))
-                           : MMSI(setzero)();
-  auto idx_lo = MM(adds_epu8)(bytes, MM(set1_epi8)(0x70));
+template <bool is_partial, size_t W = kSimdWidth>
+static FORCE_INLINE bool
+LookupHuffman(typename Simd<W>::Vec bytes, size_t bytes_in_vec,
+              const EncodeLuts<W> &luts, typename Simd<W>::Vec &nbits,
+              typename Simd<W>::Vec &bits_lo, typename Simd<W>::Vec &bits_hi) {
+  using S = Simd<W>;
+  typename S::Vec maskv =
+      is_partial ? S::loadu(kMaskVec - bytes_in_vec) : S::setzero();
+  auto idx_lo = S::adds_epu8(bytes, S::set1_epi8(0x70));
   auto idx_hi =
-      MM(adds_epu8)(MMSI(xor)(bytes, MM(set1_epi8)(-1)), MM(set1_epi8)(0x70));
+      S::adds_epu8(S::bit_xor(bytes, S::set1_epi8(-1)), S::set1_epi8(0x70));
   if (is_partial) {
-    idx_lo = MMSI(or)(idx_lo, maskv);
-    idx_hi = MMSI(or)(idx_hi, maskv);
+    idx_lo = S::bit_or(idx_lo, maskv);
+    idx_hi = S::bit_or(idx_hi, maskv);
   }
 
-  nbits = MMSI(or)(MM(shuffle_epi8)(luts.first16_nbits, idx_lo),
-                   MM(shuffle_epi8)(luts.last16_nbits_rev, idx_hi));
-  bits_lo = MMSI(or)(MM(shuffle_epi8)(luts.first16_bits, idx_lo),
-                     MM(shuffle_epi8)(luts.last16_bits_rev, idx_hi));
-  auto is_mid = MMSI(and)(idx_lo, idx_hi);
+  nbits = S::bit_or(S::shuffle_epi8(luts.first16_nbits, idx_lo),
+                    S::shuffle_epi8(luts.last16_nbits_rev, idx_hi));
+  bits_lo = S::bit_or(S::shuffle_epi8(luts.first16_bits, idx_lo),
+                      S::shuffle_epi8(luts.last16_bits_rev, idx_hi));
+  auto is_mid = S::bit_and(idx_lo, idx_hi);
   if (is_partial) {
-    is_mid = MMSI(andnot)(maskv, is_mid);
+    is_mid = S::bit_andnot(maskv, is_mid);
   }
-  if (MM(movemask_epi8)(is_mid) != 0) {
-    auto not_mid_bit7 = MMSI(andnot)(is_mid, MM(set1_epi8)(-128));
-    auto idx_mid_lo = MMSI(or)(
-        MMSI(and)(MM(srli_epi16)(bytes, 4), MM(set1_epi8)(0x0F)), not_mid_bit7);
+  if (S::movemask_epi8(is_mid) != 0) {
+    auto not_mid_bit7 = S::bit_andnot(is_mid, S::set1_epi8(-128));
+    auto idx_mid_lo = S::bit_or(
+        S::bit_and(S::template srli_epi16<4>(bytes), S::set1_epi8(0x0F)),
+        not_mid_bit7);
     auto idx_mid_hi =
-        MMSI(or)(MMSI(and)(bytes, MM(set1_epi8)(0x0F)), not_mid_bit7);
+        S::bit_or(S::bit_and(bytes, S::set1_epi8(0x0F)), not_mid_bit7);
 
-    bits_lo = MMSI(or)(bits_lo, MM(shuffle_epi8)(luts.mid_lowbits, idx_mid_lo));
-    bits_hi = MM(shuffle_epi8)(luts.bitrev, idx_mid_hi);
-    nbits = MM(blendv_epi8)(nbits, MM(set1_epi8)(HuffmanTable::kMidNBits),
-                            is_mid);
+    bits_lo = S::bit_or(bits_lo, S::shuffle_epi8(luts.mid_lowbits, idx_mid_lo));
+    bits_hi = S::shuffle_epi8(luts.bitrev, idx_mid_hi);
+    nbits = S::blendv_epi8(nbits, S::set1_epi8(HuffmanTable::kMidNBits), is_mid);
     return true;
   }
   return false;
 }
 
-template <bool is_partial>
-static FORCE_INLINE void EncodeVec(MIVEC bytes, size_t bytes_in_vec,
-                                   const EncodeLuts &luts, BitWriter &lw) {
-  MIVEC nbits, bits_lo, bits_hi;
-  if (LookupHuffman<is_partial>(bytes, bytes_in_vec, luts, nbits, bits_lo,
-                                bits_hi)) {
-    WriteBitsLong(nbits, bits_lo, bits_hi, bytes_in_vec, lw);
+template <bool is_partial, size_t W = kSimdWidth>
+static FORCE_INLINE void
+EncodeVec(typename Simd<W>::Vec bytes, size_t bytes_in_vec,
+          const EncodeLuts<W> &luts, BitWriter &lw) {
+  typename Simd<W>::Vec nbits, bits_lo, bits_hi;
+  if (LookupHuffman<is_partial, W>(bytes, bytes_in_vec, luts, nbits, bits_lo,
+                                   bits_hi)) {
+    WriteBitsLong<W>(nbits, bits_lo, bits_hi, bytes_in_vec, lw);
   } else {
-    WriteBitsShort(nbits, bits_lo, bytes_in_vec, lw);
+    WriteBitsShort<W>(nbits, bits_lo, bytes_in_vec, lw);
   }
 }
 
-static NOINLINE void EncodePartialChunk(const MIVEC bytes,
+static NOINLINE void EncodePartialChunk(const Vec bytes,
                                           const size_t bytes_in_vec,
                                           const HuffmanTable &table,
                                           BitWriter *__restrict writer) {
   BitWriter lw = *writer;
-  EncodeLuts luts(table);
+  EncodeLuts<> luts(table);
   EncodeVec<true>(bytes, bytes_in_vec, luts, lw);
   *writer = lw;
 }
@@ -1327,16 +1495,17 @@ EncodeRowImpl(size_t bytes_per_line,
               const unsigned char *__restrict topleft_buf,
               const HuffmanTable &table, uint32_t &s1, uint32_t &s2,
               BitWriter *__restrict writer) {
-  auto adler_accum_s1 = INT2VEC(s1);
-  auto adler_accum_s2 = INT2VEC(s2);
-  auto adler_s1_sum = MMSI(setzero)();
+  using S = DefaultSimd;
+  auto adler_accum_s1 = S::int2vec(s1);
+  auto adler_accum_s2 = S::int2vec(s2);
+  auto adler_s1_sum = S::setzero();
 
   uint16_t bytes_since_flush = 1;
 
   auto flush_adler = [&]() FORCE_INLINE_LAMBDA {
-    adler_accum_s2 = MM(add_epi32)(
-        adler_accum_s2, MM(slli_epi32)(adler_s1_sum, SIMD_WIDTH == 32 ? 5 : 4));
-    adler_s1_sum = MMSI(setzero)();
+    adler_accum_s2 = S::add_epi32(
+        adler_accum_s2, S::slli_epi32<kSimdWidth == 32 ? 5 : 4>(adler_s1_sum));
+    adler_s1_sum = S::setzero();
 
     uint32_t ls1 = hadd(adler_accum_s1);
     uint32_t ls2 = hadd(adler_accum_s2);
@@ -1344,56 +1513,54 @@ EncodeRowImpl(size_t bytes_per_line,
     ls2 %= kAdler32Mod;
     s1 = ls1;
     s2 = ls2;
-    adler_accum_s1 = INT2VEC(s1);
-    adler_accum_s2 = INT2VEC(s2);
+    adler_accum_s1 = S::int2vec(s1);
+    adler_accum_s2 = S::int2vec(s2);
     bytes_since_flush = 0;
   };
 
   BitWriter lw = *writer;
-  EncodeLuts luts(table);
+  EncodeLuts<> luts(table);
 
-  auto encode_full_cb = [&](const MIVEC bytes) FORCE_INLINE_LAMBDA {
-    EncodeVec<false>(bytes, SIMD_WIDTH, luts, lw);
+  auto encode_full_cb = [&](const Vec bytes) FORCE_INLINE_LAMBDA {
+    EncodeVec<false>(bytes, S::kWidth, luts, lw);
   };
 
-  auto encode_partial_cb = [&](const MIVEC bytes,
+  auto encode_partial_cb = [&](const Vec bytes,
                                const size_t bytes_in_vec) FORCE_INLINE_LAMBDA {
     *writer = lw;
     EncodePartialChunk(bytes, bytes_in_vec, table, writer);
     lw = *writer;
   };
 
-  auto adler_chunk_cb = [&](const MIVEC pdata, size_t bytes_in_vec,
+  auto adler_chunk_cb = [&](const Vec pdata, size_t bytes_in_vec,
                             size_t) FORCE_INLINE_LAMBDA {
     bytes_since_flush += bytes_in_vec;
     auto bytes = pdata;
 
-    alignas(SIMD_WIDTH) static constexpr int8_t kAdlerMuls[SIMD_WIDTH] = {
-#if SIMD_WIDTH == 32
+    alignas(S::kWidth) static constexpr int8_t kAdlerMuls[S::kWidth] = {
+#if FPNGE_AVX2
         32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17,
 #endif
         16, 15, 14, 13, 12, 11, 10, 9,  8,  7,  6,  5,  4,  3,  2,  1};
-    auto muls = MMSI(load)((const MIVEC *)kAdlerMuls);
+    auto muls = S::load(kAdlerMuls);
 
-    if (bytes_in_vec < SIMD_WIDTH) {
-      adler_accum_s2 = MM(add_epi32)(
-          MM(mul_epu32)(MM(set1_epi32)(bytes_in_vec), adler_accum_s1),
+    if (bytes_in_vec < S::kWidth) {
+      adler_accum_s2 = S::add_epi32(
+          S::mul_epu32(S::set1_epi32(bytes_in_vec), adler_accum_s1),
           adler_accum_s2);
-      bytes =
-          MMSI(andnot)(MMSI(loadu)((MIVEC *)(kMaskVec - bytes_in_vec)), bytes);
-      muls = MM(add_epi8)(muls, MM(set1_epi8)(bytes_in_vec - SIMD_WIDTH));
+      bytes = S::bit_andnot(S::loadu(kMaskVec - bytes_in_vec), bytes);
+      muls = S::add_epi8(muls, S::set1_epi8(bytes_in_vec - S::kWidth));
     } else {
-      adler_s1_sum = MM(add_epi32)(adler_s1_sum, adler_accum_s1);
+      adler_s1_sum = S::add_epi32(adler_s1_sum, adler_accum_s1);
     }
 
-    adler_accum_s1 =
-        MM(add_epi32)(adler_accum_s1, MM(sad_epu8)(bytes, MMSI(setzero)()));
+    adler_accum_s1 = S::add_epi32(adler_accum_s1, S::sad_epu8(bytes, S::setzero()));
 
-    auto bytesmuls = MM(maddubs_epi16)(bytes, muls);
-    adler_accum_s2 = MM(add_epi32)(
-        adler_accum_s2, MM(madd_epi16)(bytesmuls, MM(set1_epi16)(1)));
+    auto bytesmuls = S::maddubs_epi16(bytes, muls);
+    adler_accum_s2 =
+        S::add_epi32(adler_accum_s2, S::madd_epi16(bytesmuls, S::set1_epi16(1)));
 
-    if (bytes_since_flush >= 5552 - SIMD_WIDTH) {
+    if (bytes_since_flush >= 5552 - S::kWidth) {
       flush_adler();
     }
   };
@@ -1455,15 +1622,16 @@ CollectSymbolCounts(size_t bytes_per_line, const unsigned char *current_row_buf,
                     uint64_t *__restrict symbol_counts,
                     const struct FPNGEOptions *options) {
 
-  auto encode_chunk_cb = [&](const MIVEC pdata, const size_t bytes_in_vec) {
-    alignas(SIMD_WIDTH) uint8_t predicted_data[SIMD_WIDTH];
-    MMSI(store)((MIVEC *)predicted_data, pdata);
+  using S = DefaultSimd;
+  auto encode_chunk_cb = [&](const Vec pdata, const size_t bytes_in_vec) {
+    alignas(S::kWidth) uint8_t predicted_data[S::kWidth];
+    S::store(predicted_data, pdata);
     for (size_t i = 0; i < bytes_in_vec; i++) {
       symbol_counts[predicted_data[i]] += 1;
     }
   };
 
-  auto adler_chunk_cb = [&](const MIVEC, size_t, size_t) {};
+  auto adler_chunk_cb = [&](const Vec, size_t, size_t) {};
 
   auto encode_rle_cb = [&](size_t run) {
     symbol_counts[0] += 1;
@@ -1493,8 +1661,8 @@ CollectSymbolCounts(size_t bytes_per_line, const unsigned char *current_row_buf,
     });
   };
 
-  auto encode_full_cb = [&](const MIVEC pdata) FORCE_INLINE_LAMBDA {
-    encode_chunk_cb(pdata, SIMD_WIDTH);
+  auto encode_full_cb = [&](const Vec pdata) FORCE_INLINE_LAMBDA {
+    encode_chunk_cb(pdata, S::kWidth);
   };
 
   if (options->predictor == FPNGE_PREDICTOR_APPROX) {
@@ -1582,22 +1750,23 @@ void CopyRow(unsigned char *dst, const unsigned char *src, size_t nb_channels,
     memcpy(dst, src, nb_channels * bytes_per_channel * width);
     return;
   }
+  using S = DefaultSimd;
   size_t x = 0;
   if (nb_channels == 4 && bytes_per_channel == 1) {
-    for (; x + SIMD_WIDTH / 4 <= width; x += SIMD_WIDTH / 4) {
-      auto vec = MMSI(loadu)((MIVEC *)(src + x * 4));
-      auto shuf = MM(shuffle_epi8)(
-          vec, BCAST128(_mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14,
-                                      13, 12, 15)));
-      MMSI(storeu)((MIVEC *)(dst + x * 4), shuf);
+    for (; x + S::kWidth / 4 <= width; x += S::kWidth / 4) {
+      auto vec = S::loadu(src + x * 4);
+      auto shuf = S::shuffle_epi8(
+          vec, S::bcast128(_mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11,
+                                         14, 13, 12, 15)));
+      S::storeu(dst + x * 4, shuf);
     }
   } else if (nb_channels == 4 && bytes_per_channel == 2) {
-    for (; x + SIMD_WIDTH / 8 <= width; x += SIMD_WIDTH / 8) {
-      auto vec = MMSI(loadu)((MIVEC *)(src + x * 8));
-      auto shuf = MM(shuffle_epi8)(
-          vec, BCAST128(_mm_setr_epi8(4, 5, 2, 3, 0, 1, 6, 7, 12, 13, 10, 11, 8,
-                                      9, 14, 15)));
-      MMSI(storeu)((MIVEC *)(dst + x * 8), shuf);
+    for (; x + S::kWidth / 8 <= width; x += S::kWidth / 8) {
+      auto vec = S::loadu(src + x * 8);
+      auto shuf = S::shuffle_epi8(
+          vec, S::bcast128(_mm_setr_epi8(4, 5, 2, 3, 0, 1, 6, 7, 12, 13, 10, 11,
+                                         8, 9, 14, 15)));
+      S::storeu(dst + x * 8, shuf);
     }
   } else if (nb_channels == 3 && bytes_per_channel == 1) {
     for (; x + 16 <= width; x += 16) {
@@ -1714,22 +1883,22 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
   // allows for padding, and for extra initial space for the "left" pixel for
   // predictors.
   size_t bytes_per_line_buf =
-      (bytes_per_line + 4 * bytes_per_channel + SIMD_WIDTH - 1) / SIMD_WIDTH *
-      SIMD_WIDTH;
+      (bytes_per_line + 4 * bytes_per_channel + kSimdWidth - 1) / kSimdWidth *
+      kSimdWidth;
 
   // Extra space for alignment purposes.
-  std::vector<unsigned char> buf(bytes_per_line_buf * 2 + SIMD_WIDTH - 1 +
+  std::vector<unsigned char> buf(bytes_per_line_buf * 2 + kSimdWidth - 1 +
                                  4 * bytes_per_channel);
   unsigned char *aligned_buf_ptr = buf.data() + 4 * bytes_per_channel;
-  aligned_buf_ptr += (intptr_t)aligned_buf_ptr % SIMD_WIDTH
-                         ? (SIMD_WIDTH - (intptr_t)aligned_buf_ptr % SIMD_WIDTH)
+  aligned_buf_ptr += (intptr_t)aligned_buf_ptr % kSimdWidth
+                         ? (kSimdWidth - (intptr_t)aligned_buf_ptr % kSimdWidth)
                          : 0;
 
-  std::vector<unsigned char> pdata_buf(bytes_per_line_buf + SIMD_WIDTH - 1);
+  std::vector<unsigned char> pdata_buf(bytes_per_line_buf + kSimdWidth - 1);
   unsigned char *aligned_pdata_ptr = pdata_buf.data();
   aligned_pdata_ptr +=
-      (intptr_t)aligned_pdata_ptr % SIMD_WIDTH
-          ? (SIMD_WIDTH - (intptr_t)aligned_pdata_ptr % SIMD_WIDTH)
+      (intptr_t)aligned_pdata_ptr % kSimdWidth
+          ? (kSimdWidth - (intptr_t)aligned_pdata_ptr % kSimdWidth)
           : 0;
 
   struct FPNGEOptions default_options;
@@ -1850,14 +2019,5 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
 
   return static_cast<size_t>(writer.out - out_start);
 }
-
-#undef MM
-#undef MMSI
-#undef MIVEC
-#undef BCAST128
-#undef ZEXT128
-#undef INT2VEC
-#undef SIMD_WIDTH
-#undef SIMD_MASK
 
 #endif // defined(FPNGE_SELF_INCLUDE) || !FPNGE_ENABLE_DYNAMIC_DISPATCH
