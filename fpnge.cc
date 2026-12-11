@@ -2405,6 +2405,34 @@ static void UpdateAdler32Span(uint32_t &s1, uint32_t &s2,
   }
 }
 
+static bool ShouldUseStoredBlock(size_t height, size_t sampled_rows,
+                                 size_t bytes_per_line,
+                                 const uint64_t *symbol_counts,
+                                 const HuffmanTable &huffman_table) {
+  if (height == 0 || sampled_rows == 0) {
+    return false;
+  }
+  uint64_t est_bits = uint64_t(sampled_rows) * huffman_table.nbits[4];
+  for (size_t s = 0; s < 256; s++) {
+    est_bits += symbol_counts[s] * huffman_table.nbits[s];
+  }
+  for (size_t i = 0; i < 29; i++) {
+    est_bits += symbol_counts[257 + i] *
+                (huffman_table.nbits[257 + i] + kLZ77NBits[i] +
+                 huffman_table.dist_nbits);
+  }
+  uint64_t total_raw_bytes = uint64_t(height) * (bytes_per_line + 1);
+  uint64_t stored_bits =
+      total_raw_bytes * 8 + ((total_raw_bytes + 65534) / 65535) * 40;
+  uint64_t huff_bits = (est_bits / sampled_rows) * height +
+                       ((est_bits % sampled_rows) * height) / sampled_rows;
+  if (sampled_rows < height) {
+    huff_bits += huff_bits / 64;
+  }
+  huff_bits += 1224; // Dynamic Huffman header (~153 bytes)
+  return huff_bits >= stored_bits;
+}
+
 static NOINLINE void
 EncodeStoredRows(const void *data, size_t width, size_t row_stride,
                  size_t height, size_t num_channels, size_t bytes_per_channel,
@@ -2612,6 +2640,7 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
     y1 = 1;
   }
 
+  size_t sampled_rows = 0;
   for (size_t y = y0; y < y1; y++) {
     const unsigned char *current_row_in =
         static_cast<const unsigned char *>(data) + row_stride * y;
@@ -2632,11 +2661,20 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
 
     CollectSymbolCounts(bytes_per_line, current_row_buf, top_buf, left_buf,
                         topleft_buf, aligned_pdata_ptr, symbol_counts, options);
+    sampled_rows++;
   }
 
   memset(buf.data(), 0, buf.size());
 
   HuffmanTable huffman_table(symbol_counts);
+
+  if (ShouldUseStoredBlock(height, sampled_rows, bytes_per_line, symbol_counts,
+                           huffman_table)) {
+    EncodeStoredRows(data, width, row_stride, height, num_channels,
+                     bytes_per_channel, bytes_per_line, options, swap_16, s1,
+                     s2, writer, crc, crc_pos);
+    return finish_png();
+  }
 
   // Single block, dynamic huffman
   writer.Write(3, 0b101);
