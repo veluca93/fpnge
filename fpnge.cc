@@ -2145,8 +2145,8 @@ CollectSymbolCounts(size_t bytes_per_line, const unsigned char *current_row_buf,
   }
 }
 
-static void AppendBE32(size_t value, BitWriter *__restrict writer) {
-  writer->Write(8, value >> 24);
+static void AppendBE32(uint32_t value, BitWriter *__restrict writer) {
+  writer->Write(8, (value >> 24) & 0xFF);
   writer->Write(8, (value >> 16) & 0xFF);
   writer->Write(8, (value >> 8) & 0xFF);
   writer->Write(8, value & 0xFF);
@@ -2167,8 +2167,8 @@ static void WriteHeader(size_t width, size_t height, size_t bytes_per_channel,
   unsigned char *crc_start = writer->out;
   // IHDR
   writer->Write(32, 0x52444849);
-  AppendBE32(width, writer);
-  AppendBE32(height, writer);
+  AppendBE32(static_cast<uint32_t>(width), writer);
+  AppendBE32(static_cast<uint32_t>(height), writer);
   // Bit depth
   writer->Write(8, bytes_per_channel * 8);
   // Colour type
@@ -2187,13 +2187,13 @@ static void WriteHeader(size_t width, size_t height, size_t bytes_per_channel,
     writer->Write(32, 0xfe23234d); // CRC
   }
   for (int i = 0; i < num_additional_chunks; i++) {
-    AppendBE32(additional_chunks[i].data_size, writer);
+    AppendBE32(static_cast<uint32_t>(additional_chunks[i].data_size), writer);
     unsigned char *crc_start = writer->out;
     uint32_t name = 0;
     memcpy(&name, additional_chunks[i].name, 4);
     writer->Write(32, name);
     writer->WriteBytes(additional_chunks[i].data,
-                       additional_chunks[i].data_size);
+                       static_cast<size_t>(additional_chunks[i].data_size));
     uint32_t crc = Crc32().update_final(crc_start, writer->out - crc_start);
     AppendBE32(crc, writer);
   }
@@ -2465,7 +2465,10 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
   AppendBE32(adler32, &writer);
 
   size_t data_len = static_cast<size_t>(writer.out - chunk_length_pos - 8);
-  chunk_length_pos[0] = data_len >> 24;
+  if (data_len > size_t{0x7FFFFFFFu}) {
+    return 0;
+  }
+  chunk_length_pos[0] = (data_len >> 24) & 0xFF;
   chunk_length_pos[1] = (data_len >> 16) & 0xFF;
   chunk_length_pos[2] = (data_len >> 8) & 0xFF;
   chunk_length_pos[3] = data_len & 0xFF;
