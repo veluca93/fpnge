@@ -1078,7 +1078,8 @@ static void UpdateAdler32(uint32_t &s1, uint32_t &s2, uint8_t byte) {
   s2 %= kAdler32Mod;
 }
 
-static uint32_t hadd(Vec v) {
+template <bool odd_lanes_zero = false>
+static FORCE_INLINE uint32_t hadd(Vec v) {
 #if FPNGE_AVX512
   auto sum256 = _mm256_add_epi32(_mm512_castsi512_si256(v),
                                  _mm512_extracti64x4_epi64(v, 1));
@@ -1091,7 +1092,9 @@ static uint32_t hadd(Vec v) {
   auto sum = v;
 #endif
   sum = _mm_add_epi32(sum, _mm_srli_si128(sum, 8));
-  sum = _mm_add_epi32(sum, _mm_srli_si128(sum, 4));
+  if (!odd_lanes_zero) {
+    sum = _mm_add_epi32(sum, _mm_srli_si128(sum, 4));
+  }
   return _mm_cvtsi128_si32(sum);
 }
 
@@ -1417,7 +1420,7 @@ TryPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
         [](const Vec, size_t, size_t, bool) {}, rle_cost_cb);
   }
   size_t cost = cost_rle + non_rle_bytes * HuffmanTable::kMidNBits -
-                hadd(saved_direct);
+                hadd<true>(saved_direct);
   if (cost < best_cost) {
     best_cost = cost;
     predictor = pred;
@@ -1695,9 +1698,9 @@ SelectPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
     }
 
     uint8_t predictor = 1;
-    size_t best_cost = hadd(cost1);
+    size_t best_cost = hadd<true>(cost1);
     auto test_cost = [&](Vec costv, uint8_t pred) {
-      size_t cost = hadd(costv);
+      size_t cost = hadd<true>(costv);
       if (cost < best_cost) {
         best_cost = cost;
         predictor = pred;
@@ -1967,7 +1970,7 @@ struct SimdAdler32 {
         S::slli_epi32<kSimdWidth == 64 ? 6 : (kSimdWidth == 32 ? 5 : 4)>(
             s1_sum));
     s1_sum = S::setzero();
-    s1 = hadd(accum_s1) % kAdler32Mod;
+    s1 = hadd<true>(accum_s1) % kAdler32Mod;
     s2 = hadd(accum_s2) % kAdler32Mod;
     accum_s1 = S::int2vec(s1);
     accum_s2 = S::int2vec(s2);
