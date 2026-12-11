@@ -2146,6 +2146,17 @@ CollectSymbolCounts(size_t bytes_per_line, const unsigned char *current_row_buf,
   }
 }
 
+static bool IsValidAdditionalChunkName(const char name[4]) {
+  for (size_t i = 0; i < 4; i++) {
+    unsigned char c = static_cast<unsigned char>(name[i]);
+    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) {
+      return false;
+    }
+  }
+  return memcmp(name, "IHDR", 4) != 0 && memcmp(name, "IDAT", 4) != 0 &&
+         memcmp(name, "IEND", 4) != 0 && memcmp(name, "PLTE", 4) != 0;
+}
+
 static void AppendBE32(uint32_t value, BitWriter *__restrict writer) {
   writer->Write(8, (value >> 24) & 0xFF);
   writer->Write(8, (value >> 16) & 0xFF);
@@ -2334,19 +2345,54 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
                               const struct FPNGEOptions *options) {
   size_t required_output = FPNGEOutputAllocSize(
       bytes_per_channel, num_channels, width, height, options);
-  if (required_output == 0 || output_size < required_output) {
+  if (required_output == 0 || output_size < required_output ||
+      data == nullptr || output == nullptr) {
     return 0;
   }
-  assert(bytes_per_channel == 1 || bytes_per_channel == 2);
-  assert(num_channels != 0 && num_channels <= 4);
-  size_t bytes_per_line = bytes_per_channel * num_channels * width;
-  assert(row_stride >= bytes_per_line);
+  size_t max_sz = ~size_t{0};
+  size_t bpp = bytes_per_channel * num_channels;
+  size_t bytes_per_line = bpp * width;
+  if (row_stride < bytes_per_line ||
+      (height > 1 && row_stride > (max_sz - bytes_per_line) / (height - 1))) {
+    return 0;
+  }
+
+  struct FPNGEOptions default_options;
+  if (options == nullptr) {
+    FPNGEFillOptions(&default_options, FPNGE_COMPRESS_LEVEL_DEFAULT,
+                     FPNGE_CICP_NONE);
+    options = &default_options;
+  }
+
+  // options sanity check
+  if (options->predictor < 0 || options->predictor > FPNGE_PREDICTOR_BEST ||
+      static_cast<unsigned char>(options->huffman_sample) > 127 ||
+      (options->channel_order != FPNGE_ORDER_RGB &&
+       options->channel_order != FPNGE_ORDER_BGR) ||
+      (options->cicp_colorspace != FPNGE_CICP_NONE &&
+       options->cicp_colorspace != FPNGE_CICP_PQ)) {
+    return 0;
+  }
+  for (int i = 0; i < options->num_additional_chunks; i++) {
+    const FPNGEAdditionalChunk &chunk = options->additional_chunks[i];
+    if ((chunk.data_size > 0 && chunk.data == nullptr) ||
+        !IsValidAdditionalChunkName(chunk.name)) {
+      return 0;
+    }
+  }
 
   // allows for padding, and for extra initial space for the "left" pixel for
   // predictors.
+  size_t line_slack = 4 * bytes_per_channel + kSimdWidth - 1;
+  if (bytes_per_line > max_sz - line_slack) {
+    return 0;
+  }
   size_t bytes_per_line_buf =
-      (bytes_per_line + 4 * bytes_per_channel + kSimdWidth - 1) / kSimdWidth *
-      kSimdWidth;
+      (bytes_per_line + line_slack) / kSimdWidth * kSimdWidth;
+  if (bytes_per_line_buf >
+      (max_sz - (kSimdWidth - 1 + 4 * bytes_per_channel)) / 2) {
+    return 0;
+  }
 
   // Extra space for alignment purposes.
   std::vector<unsigned char> buf(bytes_per_line_buf * 2 + kSimdWidth - 1 +
@@ -2365,17 +2411,6 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
   if (pdata_misalign != 0) {
     aligned_pdata_ptr += kSimdWidth - pdata_misalign;
   }
-
-  struct FPNGEOptions default_options;
-  if (options == nullptr) {
-    FPNGEFillOptions(&default_options, FPNGE_COMPRESS_LEVEL_DEFAULT,
-                     FPNGE_CICP_NONE);
-    options = &default_options;
-  }
-
-  // options sanity check
-  assert(options->predictor >= 0 && options->predictor <= FPNGE_PREDICTOR_BEST);
-  assert(options->huffman_sample >= 0 && options->huffman_sample <= 127);
 
   unsigned char *out_start = static_cast<unsigned char *>(output);
   BitWriter writer;
