@@ -971,8 +971,6 @@ public:
     }
 
     const auto k3k4 = _mm_set_epi32(1, 0x751997d0, 0, 0xccaa009e);
-    const auto k5k4 = _mm_set_epi32(1, 0x63cd6124, 0, 0xccaa009e);
-    const auto poly = _mm_set_epi32(1, 0xdb710640, 0, 0xf7011641);
 
     x0 = double_xor(x1, _mm_clmulepi64_si128(x0, k3k4, 0x10),
                     _mm_clmulepi64_si128(x0, k3k4, 0x01));
@@ -981,27 +979,15 @@ public:
     x0 = double_xor(x3, _mm_clmulepi64_si128(x0, k3k4, 0x10),
                     _mm_clmulepi64_si128(x0, k3k4, 0x01));
 
-    x1 =
-        _mm_xor_si128(_mm_clmulepi64_si128(x0, k5k4, 0), _mm_srli_si128(x0, 8));
-
-    x0 = _mm_slli_si128(x1, 4);
-    x0 = _mm_clmulepi64_si128(x0, k5k4, 0x10);
-#if FPNGE_AVX512 || defined(__AVX512VL__)
-    x0 = _mm_ternarylogic_epi32(x0, x1, _mm_set_epi32(0, -1, -1, 0), 0x28);
-#else
-    x1 = _mm_and_si128(x1, _mm_set_epi32(0, -1, -1, 0));
-    x0 = _mm_xor_si128(x0, x1);
-#endif
-
-    x1 = _mm_clmulepi64_si128(x0, poly, 0);
-    x1 = _mm_clmulepi64_si128(x1, poly, 0x10);
-#if FPNGE_AVX512 || defined(__AVX512VL__)
-    x1 = _mm_ternarylogic_epi32(x1, x0, x0, 0xC3); // NOT(XOR(x1, x0))
-#else
-    x0 = _mm_xor_si128(x0, _mm_set_epi32(0, -1, -1, 0));
-    x1 = _mm_xor_si128(x1, x0);
-#endif
-    return _mm_extract_epi32(x1, 2);
+    // 3-multiply 96-bit Barrett reduction.
+    x0 = _mm_xor_si128(_mm_clmulepi64_si128(x0, k3k4, 0x00),
+                       _mm_srli_si128(x0, 8));
+    const auto barrett = _mm_set_epi64x(
+        static_cast<long long>(0x1db710641ULL),
+        static_cast<long long>(0xb4e5b025f7011641ULL));
+    x1 = _mm_clmulepi64_si128(x0, barrett, 0x00);
+    x1 = _mm_clmulepi64_si128(x1, barrett, 0x10);
+    return ~static_cast<uint32_t>(_mm_extract_epi32(_mm_xor_si128(x0, x1), 2));
   }
 };
 #else
