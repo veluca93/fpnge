@@ -95,8 +95,7 @@ inline void FPNGEFillOptions(struct FPNGEOptions *options, int level,
 // bytes_per_channel = 1/2 for 8-bit and 16-bit. num_channels: 1/2/3/4
 // (G/GA/RGB/RGBA). 16-bit inputs default to big-endian (PNG network order)
 // and can be configured via options->byte_order.
-// Returns 0 on invalid arguments, insufficient output_size, or if the encoded
-// IDAT payload exceeds the PNG 2^31 - 1 byte chunk size limit.
+// Returns 0 on invalid arguments or insufficient output_size.
 size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
                    const void *data, size_t width, size_t row_stride,
                    size_t height, void *output, size_t output_size,
@@ -126,6 +125,11 @@ inline size_t FPNGEOutputAllocSize(size_t bytes_per_channel,
   }
   // likely an overestimate
   size_t total = 1024 + row_bound * height;
+  size_t idat_overhead = (total / (size_t)(16u << 20)) * 12;
+  if (idat_overhead > max_sz - total) {
+    return 0;
+  }
+  total += idat_overhead;
   if (options == NULL) {
     return total;
   }

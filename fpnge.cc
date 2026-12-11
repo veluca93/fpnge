@@ -2433,13 +2433,59 @@ static bool ShouldUseStoredBlock(size_t height, size_t sampled_rows,
   return huff_bits >= stored_bits;
 }
 
+static void StoreBE32(unsigned char *dst, uint32_t v) {
+  dst[0] = (v >> 24) & 0xFF;
+  dst[1] = (v >> 16) & 0xFF;
+  dst[2] = (v >> 8) & 0xFF;
+  dst[3] = v & 0xFF;
+}
+
+static constexpr size_t kMaxIdatChunkSize = size_t{16} << 20; // 16 MiB
+
+struct IdatWriter {
+  BitWriter &writer;
+  Crc32 crc;
+  unsigned char *len_pos = nullptr;
+  unsigned char *crc_pos = nullptr;
+  bool ok = true;
+
+  explicit IdatWriter(BitWriter &w) : writer(w) { Begin(); }
+
+  void Begin() {
+    len_pos = writer.out;
+    writer.out += 4;
+    crc_pos = writer.out;
+    writer.WriteBytes("IDAT", 4);
+    crc = Crc32();
+  }
+
+  void End() {
+    size_t len = static_cast<size_t>(writer.out - len_pos - 8);
+    if (len > size_t{0x7FFFFFFFu}) {
+      ok = false;
+    }
+    StoreBE32(len_pos, static_cast<uint32_t>(len));
+    unsigned char crc_be[4];
+    StoreBE32(crc_be, crc.update_final(crc_pos, writer.out - crc_pos));
+    writer.WriteBytes(reinterpret_cast<const char *>(crc_be), 4);
+  }
+
+  void Update() {
+    if (static_cast<size_t>(writer.out - len_pos - 8) >= kMaxIdatChunkSize) {
+      End();
+      Begin();
+    } else {
+      crc_pos += crc.update(crc_pos, writer.out - crc_pos);
+    }
+  }
+};
+
 static NOINLINE void
 EncodeStoredRows(const void *data, size_t width, size_t row_stride,
                  size_t height, size_t num_channels, size_t bytes_per_channel,
                  size_t bytes_per_line, const struct FPNGEOptions *options,
-                 bool swap_16, uint32_t &s1, uint32_t &s2, BitWriter &writer,
-                 Crc32 &crc, unsigned char *&crc_pos) {
-  assert(writer.bits_in_buffer == 0);
+                 bool swap_16, uint32_t &s1, uint32_t &s2, IdatWriter &idat) {
+  assert(idat.writer.bits_in_buffer == 0);
   uint64_t stream_rem = uint64_t(height) * (1 + bytes_per_line);
   size_t blk_rem = 0;
   auto emit = [&](const unsigned char *p, size_t n) {
@@ -2451,11 +2497,12 @@ EncodeStoredRows(const void *data, size_t width, size_t row_stride,
         const unsigned char hdr[5] = {uint8_t(chunk == stream_rem),
                                       uint8_t(len), uint8_t(len >> 8),
                                       uint8_t(nlen), uint8_t(nlen >> 8)};
-        writer.WriteBytes(reinterpret_cast<const char *>(hdr), 5);
+        idat.Update();
+        idat.writer.WriteBytes(reinterpret_cast<const char *>(hdr), 5);
         blk_rem = chunk;
       }
       size_t take = std::min(n, blk_rem);
-      writer.WriteBytes(reinterpret_cast<const char *>(p), take);
+      idat.writer.WriteBytes(reinterpret_cast<const char *>(p), take);
       p += take;
       n -= take;
       blk_rem -= take;
@@ -2479,7 +2526,7 @@ EncodeStoredRows(const void *data, size_t width, size_t row_stride,
     emit(&filter, 1);
     UpdateAdler32Span(s1, s2, row, bytes_per_line);
     emit(row, bytes_per_line);
-    crc_pos += crc.update(crc_pos, writer.out - crc_pos);
+    idat.Update();
   }
 }
 
@@ -2552,16 +2599,11 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
               options->cicp_colorspace, options->additional_chunks,
               options->num_additional_chunks, &writer);
 
-  assert(writer.bits_in_buffer == 0);
-  unsigned char *chunk_length_pos = writer.out;
-  writer.out += 4; // Skip space for length.
-  unsigned char *crc_pos = writer.out;
-  writer.Write(32, 0x54414449); // IDAT
+  IdatWriter idat(writer);
   // Deflate header
   writer.Write(8, 8);  // deflate with smallest window
   writer.Write(8, 29); // cfm+flg check value
 
-  Crc32 crc;
   uint32_t s1 = 1;
   uint32_t s2 = 0;
 
@@ -2569,19 +2611,12 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
     assert(writer.bits_in_buffer == 0);
     s1 %= kAdler32Mod;
     s2 %= kAdler32Mod;
+    idat.Update();
     AppendBE32((s2 << 16) | s1, &writer);
-
-    size_t data_len = static_cast<size_t>(writer.out - chunk_length_pos - 8);
-    if (data_len > size_t{0x7FFFFFFFu}) {
+    idat.End();
+    if (!idat.ok) {
       return 0;
     }
-    chunk_length_pos[0] = (data_len >> 24) & 0xFF;
-    chunk_length_pos[1] = (data_len >> 16) & 0xFF;
-    chunk_length_pos[2] = (data_len >> 8) & 0xFF;
-    chunk_length_pos[3] = data_len & 0xFF;
-
-    auto final_crc = crc.update_final(crc_pos, writer.out - crc_pos);
-    AppendBE32(final_crc, &writer);
 
     // IEND (write exact 12 bytes without BitWriter::Write 8-byte overshoot)
     static constexpr char kIend[12] = {0, 0, 0, 0, 'I', 'E',
@@ -2594,7 +2629,7 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
   if (options->predictor == FPNGE_PREDICTOR_STORED) {
     EncodeStoredRows(data, width, row_stride, height, num_channels,
                      bytes_per_channel, bytes_per_line, options, swap_16, s1,
-                     s2, writer, crc, crc_pos);
+                     s2, idat);
     return finish_png();
   }
 
@@ -2672,7 +2707,7 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
                            huffman_table)) {
     EncodeStoredRows(data, width, row_stride, height, num_channels,
                      bytes_per_channel, bytes_per_line, options, swap_16, s1,
-                     s2, writer, crc, crc_pos);
+                     s2, idat);
     return finish_png();
   }
 
@@ -2699,7 +2734,7 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
                  topleft_buf, aligned_pdata_ptr, huffman_table, s1, s2, &writer,
                  options);
 
-    crc_pos += crc.update(crc_pos, writer.out - crc_pos);
+    idat.Update();
   }
 
   // EOB
