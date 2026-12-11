@@ -2346,16 +2346,19 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
   std::vector<unsigned char> buf(bytes_per_line_buf * 2 + kSimdWidth - 1 +
                                  4 * bytes_per_channel);
   unsigned char *aligned_buf_ptr = buf.data() + 4 * bytes_per_channel;
-  aligned_buf_ptr += (intptr_t)aligned_buf_ptr % kSimdWidth
-                         ? (kSimdWidth - (intptr_t)aligned_buf_ptr % kSimdWidth)
-                         : 0;
+  uintptr_t buf_misalign =
+      reinterpret_cast<uintptr_t>(aligned_buf_ptr) & (kSimdWidth - 1);
+  if (buf_misalign != 0) {
+    aligned_buf_ptr += kSimdWidth - buf_misalign;
+  }
 
   std::vector<unsigned char> pdata_buf(bytes_per_line_buf + kSimdWidth - 1);
   unsigned char *aligned_pdata_ptr = pdata_buf.data();
-  aligned_pdata_ptr +=
-      (intptr_t)aligned_pdata_ptr % kSimdWidth
-          ? (kSimdWidth - (intptr_t)aligned_pdata_ptr % kSimdWidth)
-          : 0;
+  uintptr_t pdata_misalign =
+      reinterpret_cast<uintptr_t>(aligned_pdata_ptr) & (kSimdWidth - 1);
+  if (pdata_misalign != 0) {
+    aligned_pdata_ptr += kSimdWidth - pdata_misalign;
+  }
 
   struct FPNGEOptions default_options;
   if (options == nullptr) {
