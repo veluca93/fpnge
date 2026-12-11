@@ -874,10 +874,12 @@ class Crc32 {
     return _mm_xor_si128(_mm_xor_si128(a, b), c);
 #endif
   }
+  static inline __m128i do_one_fold(__m128i src, __m128i data, __m128i k) {
+    return double_xor(_mm_clmulepi64_si128(src, k, 0x01),
+                      _mm_clmulepi64_si128(src, k, 0x10), data);
+  }
   static inline __m128i do_one_fold(__m128i src, __m128i data) {
-    const auto k1k2 = _mm_set_epi32(1, 0x54442bd4, 1, 0xc6e41596);
-    return double_xor(_mm_clmulepi64_si128(src, k1k2, 0x01),
-                      _mm_clmulepi64_si128(src, k1k2, 0x10), data);
+    return do_one_fold(src, data, _mm_set_epi32(1, 0x54442bd4, 1, 0xc6e41596));
   }
 
 public:
@@ -888,42 +890,103 @@ public:
     x3 = _mm_setzero_si128();
   }
   size_t update(const unsigned char *__restrict data, size_t len) {
-    auto amount = len & ~63;
 #if FPNGE_VPCLMULQDQ
-    if (amount >= 64) {
-      const auto k1k2 =
-          _mm512_broadcast_i32x4(_mm_set_epi32(1, 0x54442bd4, 1, 0xc6e41596));
-      __m512i x = _mm512_castsi128_si512(x0);
-      x = _mm512_inserti32x4(x, x1, 1);
-      x = _mm512_inserti32x4(x, x2, 2);
-      x = _mm512_inserti32x4(x, x3, 3);
-      for (size_t i = 0; i < amount; i += 64) {
-        auto d =
-            _mm512_loadu_si512(reinterpret_cast<const __m512i *>(data + i));
-        x = _mm512_ternarylogic_epi32(_mm512_clmulepi64_epi128(x, k1k2, 0x01),
-                                      _mm512_clmulepi64_epi128(x, k1k2, 0x10),
-                                      d, 0x96);
+    if (len < 64) {
+      return 0;
+    }
+    auto fold512 = [](__m512i src, __m512i d, __m512i k) FORCE_INLINE_LAMBDA {
+      return _mm512_ternarylogic_epi32(_mm512_clmulepi64_epi128(src, k, 0x01),
+                                       _mm512_clmulepi64_epi128(src, k, 0x10),
+                                       d, 0x96);
+    };
+    const auto k64 =
+        _mm512_broadcast_i32x4(_mm_set_epi32(1, 0x54442bd4, 1, 0xc6e41596));
+    __m512i v0 = _mm512_castsi128_si512(x0);
+    v0 = _mm512_inserti32x4(v0, x1, 1);
+    v0 = _mm512_inserti32x4(v0, x2, 2);
+    v0 = _mm512_inserti32x4(v0, x3, 3);
+    size_t i = 0;
+    if (len >= 256) {
+      const auto k256 =
+          _mm512_broadcast_i32x4(_mm_set_epi32(1, 0x1542778a, 1, 0x322d1430));
+      const auto k128 =
+          _mm512_broadcast_i32x4(_mm_set_epi32(1, 0xe88ef372, 1, 0x4a7fe880));
+      __m512i v[4] = {
+          v0,
+          _mm512_loadu_si512(reinterpret_cast<const __m512i *>(data)),
+          _mm512_loadu_si512(reinterpret_cast<const __m512i *>(data + 64)),
+          _mm512_loadu_si512(reinterpret_cast<const __m512i *>(data + 128)),
+      };
+      i = 192;
+      for (; i + 256 <= len; i += 256) {
+        for (size_t j = 0; j < 4; ++j) {
+          v[j] = fold512(
+              v[j],
+              _mm512_loadu_si512(
+                  reinterpret_cast<const __m512i *>(data + i + j * 64)),
+              k256);
+        }
       }
-      x0 = _mm512_castsi512_si128(x);
-      x1 = _mm512_extracti32x4_epi32(x, 1);
-      x2 = _mm512_extracti32x4_epi32(x, 2);
-      x3 = _mm512_extracti32x4_epi32(x, 3);
+      v[2] = fold512(v[0], v[2], k128);
+      v[3] = fold512(v[1], v[3], k128);
+      v0 = fold512(v[2], v[3], k64);
     }
+    for (; i + 64 <= len; i += 64) {
+      v0 = fold512(
+          v0, _mm512_loadu_si512(reinterpret_cast<const __m512i *>(data + i)),
+          k64);
+    }
+    x0 = _mm512_castsi512_si128(v0);
+    x1 = _mm512_extracti32x4_epi32(v0, 1);
+    x2 = _mm512_extracti32x4_epi32(v0, 2);
+    x3 = _mm512_extracti32x4_epi32(v0, 3);
+    return i;
 #else
-    for (size_t i = 0; i < amount; i += 64) {
-      x0 = do_one_fold(x0, _mm_loadu_si128((__m128i *)(data + i)));
-      x1 = do_one_fold(x1, _mm_loadu_si128((__m128i *)(data + i + 0x10)));
-      x2 = do_one_fold(x2, _mm_loadu_si128((__m128i *)(data + i + 0x20)));
-      x3 = do_one_fold(x3, _mm_loadu_si128((__m128i *)(data + i + 0x30)));
+    size_t i = 0;
+    if (len >= 128) {
+      const auto k128 = _mm_set_epi32(1, 0xe88ef372, 1, 0x4a7fe880);
+      __m128i y[8] = {
+          x0,
+          x1,
+          x2,
+          x3,
+          _mm_loadu_si128(reinterpret_cast<const __m128i *>(data)),
+          _mm_loadu_si128(reinterpret_cast<const __m128i *>(data + 0x10)),
+          _mm_loadu_si128(reinterpret_cast<const __m128i *>(data + 0x20)),
+          _mm_loadu_si128(reinterpret_cast<const __m128i *>(data + 0x30)),
+      };
+      i = 64;
+      for (; i + 128 <= len; i += 128) {
+        for (size_t j = 0; j < 8; ++j) {
+          y[j] = do_one_fold(y[j],
+                             _mm_loadu_si128(reinterpret_cast<const __m128i *>(
+                                 data + i + j * 16)),
+                             k128);
+        }
+      }
+      x0 = do_one_fold(y[0], y[4]);
+      x1 = do_one_fold(y[1], y[5]);
+      x2 = do_one_fold(y[2], y[6]);
+      x3 = do_one_fold(y[3], y[7]);
     }
+    for (; i + 64 <= len; i += 64) {
+      x0 = do_one_fold(
+          x0, _mm_loadu_si128(reinterpret_cast<const __m128i *>(data + i)));
+      x1 = do_one_fold(x1, _mm_loadu_si128(reinterpret_cast<const __m128i *>(
+                               data + i + 0x10)));
+      x2 = do_one_fold(x2, _mm_loadu_si128(reinterpret_cast<const __m128i *>(
+                               data + i + 0x20)));
+      x3 = do_one_fold(x3, _mm_loadu_si128(reinterpret_cast<const __m128i *>(
+                               data + i + 0x30)));
+    }
+    return i;
 #endif
-    return amount;
   }
   uint32_t update_final(const unsigned char *__restrict data, size_t len) {
     if (len >= 64) {
-      update(data, len);
-      data += len & ~63;
-      len &= 63;
+      size_t done = update(data, len);
+      data += done;
+      len -= done;
     }
 
     if (len >= 48) {
