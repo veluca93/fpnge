@@ -1437,8 +1437,8 @@ PackBitsLong(typename Simd<W>::Vec nbits, typename Simd<W>::Vec bits_lo,
   bits0_32_hi = _mm_add_epi32(bits0_32_hi, _mm_slli_epi32(nbits0_32_lo, 23));
   bits1_32_hi = _mm_add_epi32(bits1_32_hi, _mm_slli_epi32(nbits1_32_lo, 23));
 
-  bits0_32_hi = _mm_cvtps_epi32(_mm_castsi128_ps(bits0_32_hi));
-  bits1_32_hi = _mm_cvtps_epi32(_mm_castsi128_ps(bits1_32_hi));
+  bits0_32_hi = _mm_cvttps_epi32(_mm_castsi128_ps(bits0_32_hi));
+  bits1_32_hi = _mm_cvttps_epi32(_mm_castsi128_ps(bits1_32_hi));
 #endif
 
   nbits0 = S::madd_epi16(nbits0, S::set1_epi16(1));
@@ -1539,11 +1539,12 @@ static FORCE_INLINE void PackBitsShort(typename Simd<W>::Vec nbits,
   bits_32_hi = S::sllv_epi32(bits_32_hi, nbits_32_lo);
 #else
   // need to avoid overflow when converting float -> int, because it converts to
-  // a signed int; do this by offsetting the shift by 1
-  nbits_32_lo = _mm_add_epi16(nbits_32_lo, _mm_set1_epi32(0xFFFF));
+  // a signed int; do this by offsetting the shift by 1 (without wrap-below-0
+  // on zero-length partial-tail lanes).
+  nbits_32_lo = _mm_subs_epu16(nbits_32_lo, _mm_set1_epi32(1));
   bits_32_hi = _mm_castps_si128(_mm_cvtepi32_ps(bits_32_hi));
   bits_32_hi = _mm_add_epi32(bits_32_hi, _mm_slli_epi32(nbits_32_lo, 23));
-  bits_32_hi = _mm_cvtps_epi32(_mm_castsi128_ps(bits_32_hi));
+  bits_32_hi = _mm_cvttps_epi32(_mm_castsi128_ps(bits_32_hi));
   bits_32_hi = _mm_add_epi32(bits_32_hi, bits_32_hi); // fix under-shifting
 #endif
   nbits = S::madd_epi16(nbits, S::set1_epi16(1));
