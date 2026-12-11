@@ -1184,6 +1184,8 @@ ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
     LaneMask nz = S::nonzero_mask(pdata);
     if (nz == 0) {
       run += S::kWidth;
+      cb_adl(pdata, S::kWidth, i, true);
+      continue;
     } else if ((((nz - kLaneLo) & ~nz) & kLaneHi) == 0) {
       if (run != 0) {
         cb_rle(run);
@@ -1193,7 +1195,7 @@ ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
     } else {
       cb_mixed(pdata, nz, run);
     }
-    cb_adl(pdata, S::kWidth, i);
+    cb_adl(pdata, S::kWidth, i, false);
   }
   size_t bytes_remaining = bytes_per_line - i;
   if (bytes_remaining) {
@@ -1213,7 +1215,7 @@ ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
         cb_partial(S::zext128(S::extract128(pdata, off / 16)), len);
       }
     }
-    cb_adl(pdata, bytes_remaining, i);
+    cb_adl(pdata, bytes_remaining, i, false);
   }
   if (run != 0) {
     cb_rle(run);
@@ -1404,15 +1406,15 @@ TryPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
     ProcessRow<pred>(
         bytes_per_line, current_row_buf, top_buf, left_buf, topleft_buf,
         cost_full_cb, cost_partial_cb,
-        [=](const Vec pdata, size_t, size_t i) {
+        [=](const Vec pdata, size_t, size_t i, bool) {
           S::store(predicted_data + i, pdata);
         },
         rle_cost_cb);
   } else {
     ProcessRow<pred>(
         bytes_per_line, current_row_buf, top_buf, left_buf, topleft_buf,
-        cost_full_cb, cost_partial_cb, [](const Vec, size_t, size_t) {},
-        rle_cost_cb);
+        cost_full_cb, cost_partial_cb,
+        [](const Vec, size_t, size_t, bool) {}, rle_cost_cb);
   }
   size_t cost = cost_rle + non_rle_bytes * HuffmanTable::kMidNBits -
                 hadd(saved_direct);
@@ -2006,6 +2008,14 @@ struct SimdAdler32 {
       Flush();
     }
   }
+
+  FORCE_INLINE void UpdateZeroVec() {
+    bytes_since_flush += S::kWidth;
+    s1_sum = S::add_epi32(s1_sum, accum_s1);
+    if (bytes_since_flush >= 5552 - S::kWidth) {
+      Flush();
+    }
+  }
 };
 
 template <size_t predictor>
@@ -2034,9 +2044,13 @@ EncodeRowImpl(size_t bytes_per_line,
     lw = *writer;
   };
 
-  auto adler_chunk_cb = [&](const Vec pdata, size_t bytes_in_vec,
-                            size_t) FORCE_INLINE_LAMBDA {
-    adler.UpdateVec(pdata, bytes_in_vec);
+  auto adler_chunk_cb = [&](const Vec pdata, size_t bytes_in_vec, size_t,
+                            bool is_zero) FORCE_INLINE_LAMBDA {
+    if (is_zero) {
+      adler.UpdateZeroVec();
+    } else {
+      adler.UpdateVec(pdata, bytes_in_vec);
+    }
   };
 
   auto encode_rle_cb = [&](size_t run) FORCE_INLINE_LAMBDA {
@@ -2119,7 +2133,7 @@ CollectSymbolCounts(size_t bytes_per_line, const unsigned char *current_row_buf,
     }
   };
 
-  auto adler_chunk_cb = [&](const Vec, size_t, size_t) {};
+  auto adler_chunk_cb = [&](const Vec, size_t, size_t, bool) {};
 
   auto encode_rle_cb = [&](size_t run) {
     symbol_counts[0] += 1;
