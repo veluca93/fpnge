@@ -1925,6 +1925,69 @@ static NOINLINE void EncodeMixed64(const Vec pdata, uint64_t nz, size_t &run,
 }
 #endif
 
+struct SimdAdler32 {
+  using S = DefaultSimd;
+  uint32_t s1;
+  uint32_t s2;
+  Vec accum_s1;
+  Vec accum_s2;
+  Vec s1_sum;
+  uint16_t bytes_since_flush;
+
+  SimdAdler32(uint32_t init_s1, uint32_t init_s2, uint16_t init_bytes = 0)
+      : s1(init_s1), s2(init_s2), accum_s1(S::int2vec(init_s1)),
+        accum_s2(S::int2vec(init_s2)), s1_sum(S::setzero()),
+        bytes_since_flush(init_bytes) {}
+
+  FORCE_INLINE void Flush() {
+    accum_s2 = S::add_epi32(
+        accum_s2,
+        S::slli_epi32<kSimdWidth == 64 ? 6 : (kSimdWidth == 32 ? 5 : 4)>(
+            s1_sum));
+    s1_sum = S::setzero();
+    s1 = hadd(accum_s1) % kAdler32Mod;
+    s2 = hadd(accum_s2) % kAdler32Mod;
+    accum_s1 = S::int2vec(s1);
+    accum_s2 = S::int2vec(s2);
+    bytes_since_flush = 0;
+  }
+
+  FORCE_INLINE void UpdateVec(Vec pdata, size_t bytes_in_vec) {
+    bytes_since_flush += bytes_in_vec;
+    auto bytes = pdata;
+
+    alignas(S::kWidth) static constexpr int8_t kAdlerMuls[S::kWidth] = {
+#if FPNGE_AVX512
+        64, 63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49,
+        48, 47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37, 36, 35, 34, 33,
+#endif
+#if FPNGE_AVX2
+        32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17,
+#endif
+        16, 15, 14, 13, 12, 11, 10, 9,  8,  7,  6,  5,  4,  3,  2,  1};
+    auto muls = S::load(kAdlerMuls);
+
+    if (bytes_in_vec < S::kWidth) {
+      accum_s2 = S::add_epi32(
+          S::mul_epu32(S::set1_epi32(bytes_in_vec), accum_s1), accum_s2);
+      bytes = S::bit_andnot(S::loadu(kMaskVec - bytes_in_vec), bytes);
+      muls = S::add_epi8(muls, S::set1_epi8(bytes_in_vec - S::kWidth));
+    } else {
+      s1_sum = S::add_epi32(s1_sum, accum_s1);
+    }
+
+    accum_s1 = S::add_epi32(accum_s1, S::sad_epu8(bytes, S::setzero()));
+
+    auto bytesmuls = S::maddubs_epi16(bytes, muls);
+    accum_s2 =
+        S::add_epi32(accum_s2, S::madd_epi16(bytesmuls, S::set1_epi16(1)));
+
+    if (bytes_since_flush >= 5552 - S::kWidth) {
+      Flush();
+    }
+  }
+};
+
 template <size_t predictor>
 static NOINLINE void
 EncodeRowImpl(size_t bytes_per_line,
@@ -1935,29 +1998,7 @@ EncodeRowImpl(size_t bytes_per_line,
               const HuffmanTable &table, uint32_t &s1, uint32_t &s2,
               BitWriter *__restrict writer) {
   using S = DefaultSimd;
-  auto adler_accum_s1 = S::int2vec(s1);
-  auto adler_accum_s2 = S::int2vec(s2);
-  auto adler_s1_sum = S::setzero();
-
-  uint16_t bytes_since_flush = 1;
-
-  auto flush_adler = [&]() FORCE_INLINE_LAMBDA {
-    adler_accum_s2 = S::add_epi32(
-        adler_accum_s2,
-        S::slli_epi32<kSimdWidth == 64 ? 6 : (kSimdWidth == 32 ? 5 : 4)>(
-            adler_s1_sum));
-    adler_s1_sum = S::setzero();
-
-    uint32_t ls1 = hadd(adler_accum_s1);
-    uint32_t ls2 = hadd(adler_accum_s2);
-    ls1 %= kAdler32Mod;
-    ls2 %= kAdler32Mod;
-    s1 = ls1;
-    s2 = ls2;
-    adler_accum_s1 = S::int2vec(s1);
-    adler_accum_s2 = S::int2vec(s2);
-    bytes_since_flush = 0;
-  };
+  SimdAdler32 adler(s1, s2, 1);
 
   BitWriter lw = *writer;
   EncodeLuts<> luts(table);
@@ -1975,39 +2016,7 @@ EncodeRowImpl(size_t bytes_per_line,
 
   auto adler_chunk_cb = [&](const Vec pdata, size_t bytes_in_vec,
                             size_t) FORCE_INLINE_LAMBDA {
-    bytes_since_flush += bytes_in_vec;
-    auto bytes = pdata;
-
-    alignas(S::kWidth) static constexpr int8_t kAdlerMuls[S::kWidth] = {
-#if FPNGE_AVX512
-        64, 63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49,
-        48, 47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37, 36, 35, 34, 33,
-#endif
-#if FPNGE_AVX2
-        32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17,
-#endif
-        16, 15, 14, 13, 12, 11, 10, 9,  8,  7,  6,  5,  4,  3,  2,  1};
-    auto muls = S::load(kAdlerMuls);
-
-    if (bytes_in_vec < S::kWidth) {
-      adler_accum_s2 = S::add_epi32(
-          S::mul_epu32(S::set1_epi32(bytes_in_vec), adler_accum_s1),
-          adler_accum_s2);
-      bytes = S::bit_andnot(S::loadu(kMaskVec - bytes_in_vec), bytes);
-      muls = S::add_epi8(muls, S::set1_epi8(bytes_in_vec - S::kWidth));
-    } else {
-      adler_s1_sum = S::add_epi32(adler_s1_sum, adler_accum_s1);
-    }
-
-    adler_accum_s1 = S::add_epi32(adler_accum_s1, S::sad_epu8(bytes, S::setzero()));
-
-    auto bytesmuls = S::maddubs_epi16(bytes, muls);
-    adler_accum_s2 =
-        S::add_epi32(adler_accum_s2, S::madd_epi16(bytesmuls, S::set1_epi16(1)));
-
-    if (bytes_since_flush >= 5552 - S::kWidth) {
-      flush_adler();
-    }
+    adler.UpdateVec(pdata, bytes_in_vec);
   };
 
   auto encode_rle_cb = [&](size_t run) FORCE_INLINE_LAMBDA {
@@ -2032,7 +2041,9 @@ EncodeRowImpl(size_t bytes_per_line,
                         adler_chunk_cb, encode_rle_cb);
 #endif
 
-  flush_adler();
+  adler.Flush();
+  s1 = adler.s1;
+  s2 = adler.s2;
   *writer = lw;
 }
 
