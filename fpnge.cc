@@ -2387,6 +2387,74 @@ void CopyRow(unsigned char *dst, const unsigned char *src, size_t nb_channels,
   }
 }
 
+static void UpdateAdler32Span(uint32_t &s1, uint32_t &s2,
+                              const unsigned char *p, size_t n) {
+  using S = DefaultSimd;
+  size_t i = 0;
+  if (n >= S::kWidth) {
+    SimdAdler32 adler(s1, s2);
+    for (; i + S::kWidth <= n; i += S::kWidth) {
+      adler.UpdateVec(S::loadu(p + i), S::kWidth);
+    }
+    adler.Flush();
+    s1 = adler.s1;
+    s2 = adler.s2;
+  }
+  for (; i < n; i++) {
+    UpdateAdler32(s1, s2, p[i]);
+  }
+}
+
+static NOINLINE void
+EncodeStoredRows(const void *data, size_t width, size_t row_stride,
+                 size_t height, size_t num_channels, size_t bytes_per_channel,
+                 size_t bytes_per_line, const struct FPNGEOptions *options,
+                 bool swap_16, uint32_t &s1, uint32_t &s2, BitWriter &writer,
+                 Crc32 &crc, unsigned char *&crc_pos) {
+  assert(writer.bits_in_buffer == 0);
+  uint64_t stream_rem = uint64_t(height) * (1 + bytes_per_line);
+  size_t blk_rem = 0;
+  auto emit = [&](const unsigned char *p, size_t n) {
+    while (n > 0) {
+      if (blk_rem == 0) {
+        size_t chunk = std::min<size_t>(65535, stream_rem);
+        uint16_t len = uint16_t(chunk);
+        uint16_t nlen = uint16_t(~len);
+        const unsigned char hdr[5] = {uint8_t(chunk == stream_rem),
+                                      uint8_t(len), uint8_t(len >> 8),
+                                      uint8_t(nlen), uint8_t(nlen >> 8)};
+        writer.WriteBytes(reinterpret_cast<const char *>(hdr), 5);
+        blk_rem = chunk;
+      }
+      size_t take = std::min(n, blk_rem);
+      writer.WriteBytes(reinterpret_cast<const char *>(p), take);
+      p += take;
+      n -= take;
+      blk_rem -= take;
+      stream_rem -= take;
+    }
+  };
+  const bool need_copy =
+      swap_16 ||
+      (options->channel_order != FPNGE_ORDER_RGB && num_channels > 2);
+  std::vector<unsigned char> row_buf(need_copy ? bytes_per_line : 0);
+  for (size_t y = 0; y < height; y++) {
+    const unsigned char *row =
+        static_cast<const unsigned char *>(data) + row_stride * y;
+    if (need_copy) {
+      CopyRow(row_buf.data(), row, num_channels, bytes_per_channel,
+              (FPNGEColorChannelOrder)options->channel_order, swap_16, width);
+      row = row_buf.data();
+    }
+    const uint8_t filter = 0;
+    UpdateAdler32(s1, s2, filter);
+    emit(&filter, 1);
+    UpdateAdler32Span(s1, s2, row, bytes_per_line);
+    emit(row, bytes_per_line);
+    crc_pos += crc.update(crc_pos, writer.out - crc_pos);
+  }
+}
+
 } // namespace
 
 #ifdef FPNGE_SELF_INCLUDE
@@ -2422,7 +2490,8 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
   options = &effective_options;
 
   // options sanity check
-  if (options->predictor < 0 || options->predictor > FPNGE_PREDICTOR_BEST ||
+  if (options->predictor < 0 ||
+      options->predictor > FPNGE_PREDICTOR_STORED ||
       static_cast<unsigned char>(options->huffman_sample) > 127 ||
       (options->channel_order != FPNGE_ORDER_RGB &&
        options->channel_order != FPNGE_ORDER_BGR) ||
@@ -2434,7 +2503,9 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
   }
   const bool swap_16 = ShouldSwap16(bytes_per_channel, options->byte_order);
   // Keep 32-bit predictor cost accumulators well below INT32_MAX/UINT32_MAX.
-  if (effective_options.predictor > 4 && bytes_per_line >= (size_t{1} << 27)) {
+  if ((effective_options.predictor == FPNGE_PREDICTOR_APPROX ||
+       effective_options.predictor == FPNGE_PREDICTOR_BEST) &&
+      bytes_per_line >= (size_t{1} << 27)) {
     effective_options.predictor = FPNGE_PREDICTOR_FIXED_PAETH;
   }
   for (int i = 0; i < options->num_additional_chunks; i++) {
@@ -2443,6 +2514,60 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
         !IsValidAdditionalChunkName(chunk.name)) {
       return 0;
     }
+  }
+
+  unsigned char *out_start = static_cast<unsigned char *>(output);
+  BitWriter writer;
+  writer.out = out_start;
+
+  WriteHeader(width, height, bytes_per_channel, num_channels,
+              options->cicp_colorspace, options->additional_chunks,
+              options->num_additional_chunks, &writer);
+
+  assert(writer.bits_in_buffer == 0);
+  unsigned char *chunk_length_pos = writer.out;
+  writer.out += 4; // Skip space for length.
+  unsigned char *crc_pos = writer.out;
+  writer.Write(32, 0x54414449); // IDAT
+  // Deflate header
+  writer.Write(8, 8);  // deflate with smallest window
+  writer.Write(8, 29); // cfm+flg check value
+
+  Crc32 crc;
+  uint32_t s1 = 1;
+  uint32_t s2 = 0;
+
+  auto finish_png = [&]() -> size_t {
+    assert(writer.bits_in_buffer == 0);
+    s1 %= kAdler32Mod;
+    s2 %= kAdler32Mod;
+    AppendBE32((s2 << 16) | s1, &writer);
+
+    size_t data_len = static_cast<size_t>(writer.out - chunk_length_pos - 8);
+    if (data_len > size_t{0x7FFFFFFFu}) {
+      return 0;
+    }
+    chunk_length_pos[0] = (data_len >> 24) & 0xFF;
+    chunk_length_pos[1] = (data_len >> 16) & 0xFF;
+    chunk_length_pos[2] = (data_len >> 8) & 0xFF;
+    chunk_length_pos[3] = data_len & 0xFF;
+
+    auto final_crc = crc.update_final(crc_pos, writer.out - crc_pos);
+    AppendBE32(final_crc, &writer);
+
+    // IEND (write exact 12 bytes without BitWriter::Write 8-byte overshoot)
+    static constexpr char kIend[12] = {0, 0, 0, 0, 'I', 'E',
+                                       'N', 'D', '\xae', '\x42', '\x60', '\x82'};
+    writer.WriteBytes(kIend, sizeof(kIend));
+
+    return static_cast<size_t>(writer.out - out_start);
+  };
+
+  if (options->predictor == FPNGE_PREDICTOR_STORED) {
+    EncodeStoredRows(data, width, row_stride, height, num_channels,
+                     bytes_per_channel, bytes_per_line, options, swap_16, s1,
+                     s2, writer, crc, crc_pos);
+    return finish_png();
   }
 
   // allows for padding, and for extra initial space for the "left" pixel for
@@ -2475,23 +2600,6 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
   if (pdata_misalign != 0) {
     aligned_pdata_ptr += kSimdWidth - pdata_misalign;
   }
-
-  unsigned char *out_start = static_cast<unsigned char *>(output);
-  BitWriter writer;
-  writer.out = out_start;
-
-  WriteHeader(width, height, bytes_per_channel, num_channels,
-              options->cicp_colorspace, options->additional_chunks,
-              options->num_additional_chunks, &writer);
-
-  assert(writer.bits_in_buffer == 0);
-  unsigned char *chunk_length_pos = writer.out;
-  writer.out += 4; // Skip space for length.
-  unsigned char *crc_pos = writer.out;
-  writer.Write(32, 0x54414449); // IDAT
-  // Deflate header
-  writer.Write(8, 8);  // deflate with smallest window
-  writer.Write(8, 29); // cfm+flg check value
 
   uint64_t symbol_counts[286] = {};
 
@@ -2534,9 +2642,6 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
   writer.Write(3, 0b101);
   WriteHuffmanCode(huffman_table, &writer);
 
-  Crc32 crc;
-  uint32_t s1 = 1;
-  uint32_t s2 = 0;
   for (size_t y = 0; y < height; y++) {
     const unsigned char *current_row_in =
         static_cast<const unsigned char *>(data) + row_stride * y;
@@ -2563,30 +2668,7 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
   writer.Write(huffman_table.nbits[256], huffman_table.end_bits);
 
   writer.ZeroPadToByte();
-  assert(writer.bits_in_buffer == 0);
-  s1 %= kAdler32Mod;
-  s2 %= kAdler32Mod;
-  uint32_t adler32 = (s2 << 16) | s1;
-  AppendBE32(adler32, &writer);
-
-  size_t data_len = static_cast<size_t>(writer.out - chunk_length_pos - 8);
-  if (data_len > size_t{0x7FFFFFFFu}) {
-    return 0;
-  }
-  chunk_length_pos[0] = (data_len >> 24) & 0xFF;
-  chunk_length_pos[1] = (data_len >> 16) & 0xFF;
-  chunk_length_pos[2] = (data_len >> 8) & 0xFF;
-  chunk_length_pos[3] = data_len & 0xFF;
-
-  auto final_crc = crc.update_final(crc_pos, writer.out - crc_pos);
-  AppendBE32(final_crc, &writer);
-
-  // IEND (write exact 12 bytes without BitWriter::Write 8-byte overshoot)
-  static constexpr char kIend[12] = {0, 0, 0, 0, 'I', 'E',
-                                     'N', 'D', '\xae', '\x42', '\x60', '\x82'};
-  writer.WriteBytes(kIend, sizeof(kIend));
-
-  return static_cast<size_t>(writer.out - out_start);
+  return finish_png();
 }
 
 #endif // defined(FPNGE_SELF_INCLUDE) || !FPNGE_ENABLE_DYNAMIC_DISPATCH

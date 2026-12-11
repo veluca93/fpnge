@@ -26,7 +26,7 @@
 
 static int print_usage(const char *app) {
   fprintf(stderr, "Usage: %s [options] in.png out.png\n", app);
-  fprintf(stderr, "  -1..%d  compression level (default %d)\n",
+  fprintf(stderr, "  -0..%d  compression level (default %d, 0=uncompressed)\n",
           FPNGE_COMPRESS_LEVEL_BEST, FPNGE_COMPRESS_LEVEL_DEFAULT);
   fprintf(stderr, "  -r<n>  run <n> repetitions and report\n");
   fprintf(stderr, "  -pq    reinterpret input pixels as PQ and add a cICP "
@@ -48,7 +48,7 @@ int main(int argc, char **argv) {
     if (argv[arg_p][0] != '-')
       break;
     char opt = argv[arg_p][1];
-    if (opt >= '1' && opt <= '0' + FPNGE_COMPRESS_LEVEL_BEST) {
+    if (opt >= '0' && opt <= '0' + FPNGE_COMPRESS_LEVEL_BEST) {
       comp_level = opt - '0';
     } else if (opt == 'r') {
       const char *val = argv[arg_p] + 2;

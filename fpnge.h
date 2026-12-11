@@ -28,7 +28,8 @@ enum FPNGEOptionsPredictor {
   FPNGE_PREDICTOR_FIXED_AVG,
   FPNGE_PREDICTOR_FIXED_PAETH,
   FPNGE_PREDICTOR_APPROX,
-  FPNGE_PREDICTOR_BEST
+  FPNGE_PREDICTOR_BEST,
+  FPNGE_PREDICTOR_STORED // Uncompressed deflate stored blocks (PNG filter 0)
 };
 
 enum FPNGEColorChannelOrder {
@@ -62,8 +63,6 @@ struct FPNGEOptions {
 #define FPNGE_COMPRESS_LEVEL_BEST 5
 inline void FPNGEFillOptions(struct FPNGEOptions *options, int level,
                              int cicp_colorspace) {
-  if (level == 0)
-    level = FPNGE_COMPRESS_LEVEL_DEFAULT;
   options->cicp_colorspace = cicp_colorspace;
   options->huffman_sample = 1;
   options->num_additional_chunks = 0;
@@ -71,21 +70,24 @@ inline void FPNGEFillOptions(struct FPNGEOptions *options, int level,
   options->channel_order = FPNGE_ORDER_RGB;
   options->byte_order = FPNGE_ENDIAN_BIG;
   switch (level) {
+  case 0:
+    options->predictor = FPNGE_PREDICTOR_STORED;
+    break;
   case 1:
-    options->predictor = 2;
+    options->predictor = FPNGE_PREDICTOR_FIXED_TOP;
     break;
   case 2:
-    options->predictor = 4;
+    options->predictor = FPNGE_PREDICTOR_FIXED_PAETH;
     break;
   case 3:
-    options->predictor = 5;
+    options->predictor = FPNGE_PREDICTOR_APPROX;
     break;
   case 5:
     options->huffman_sample = 23;
-    options->predictor = 6;
+    options->predictor = FPNGE_PREDICTOR_BEST;
     break;
   default:
-    options->predictor = 6;
+    options->predictor = FPNGE_PREDICTOR_BEST;
     break;
   }
 }
