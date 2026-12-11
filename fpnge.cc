@@ -548,11 +548,56 @@ struct HuffmanTable {
 
   uint32_t dist_nbits, dist_bits;
 
+  template <typename T>
+  static void RunCodeLengthsDP(const uint64_t *freqs, size_t n,
+                               const uint8_t *min_limit,
+                               const uint8_t *max_limit, size_t precision,
+                               size_t max_off, uint64_t freqsum, uint8_t *nbits,
+                               T *dynp) {
+    const size_t stride = max_off + 1;
+    const T infty = static_cast<T>(freqsum * precision);
+    std::fill(dynp, dynp + stride * (n + 1), infty);
+    dynp[0] = 0;
+    for (size_t sym = 0; sym < n; sym++) {
+      const T *prev_row = dynp + sym * stride;
+      T *cur_row = dynp + (sym + 1) * stride;
+      const T f = static_cast<T>(freqs[sym]);
+      for (size_t bits = min_limit[sym]; bits <= max_limit[sym]; bits++) {
+        const size_t off_delta = size_t(1) << (precision - bits);
+        const T add = f * static_cast<T>(bits);
+        for (size_t off = 0; off + off_delta <= max_off; off++) {
+          T cand = prev_row[off] + add;
+          if (cand < cur_row[off + off_delta]) {
+            cur_row[off + off_delta] = cand;
+          }
+        }
+      }
+    }
+
+    size_t sym = n;
+    size_t off = max_off;
+    while (sym-- > 0) {
+      assert(off > 0);
+      const T *prev_row = dynp + sym * stride;
+      const T cur_val = dynp[(sym + 1) * stride + off];
+      const T f = static_cast<T>(freqs[sym]);
+      for (size_t bits = min_limit[sym]; bits <= max_limit[sym]; bits++) {
+        const size_t off_delta = size_t(1) << (precision - bits);
+        if (off_delta <= off &&
+            cur_val == prev_row[off - off_delta] + f * static_cast<T>(bits)) {
+          off -= off_delta;
+          nbits[sym] = bits;
+          break;
+        }
+      }
+    }
+  }
+
   // Computes nbits[i] for i <= n, subject to min_limit[i] <= nbits[i] <=
   // max_limit[i], so to minimize sum(nbits[i] * freqs[i]).
   static void ComputeCodeLengths(const uint64_t *freqs, size_t n,
                                  uint8_t *min_limit, uint8_t *max_limit,
-                                 uint8_t *nbits) {
+                                 uint8_t *nbits, size_t target_slots = 0) {
     size_t precision = 0;
     uint64_t freqsum = 0;
     for (size_t i = 0; i < n; i++) {
@@ -563,36 +608,19 @@ struct HuffmanTable {
       assert(min_limit[i] <= max_limit[i]);
       precision = std::max<size_t>(max_limit[i], precision);
     }
-    uint64_t infty = freqsum * precision;
-    std::vector<uint64_t> dynp(((1U << precision) + 1) * (n + 1), infty);
-    auto d = [&](size_t sym, size_t off) -> uint64_t & {
-      return dynp[sym * ((1 << precision) + 1) + off];
-    };
-    d(0, 0) = 0;
-    for (size_t sym = 0; sym < n; sym++) {
-      for (size_t bits = min_limit[sym]; bits <= max_limit[sym]; bits++) {
-        size_t off_delta = 1U << (precision - bits);
-        for (size_t off = 0; off + off_delta <= (1U << precision); off++) {
-          d(sym + 1, off + off_delta) = std::min(
-              d(sym, off) + freqs[sym] * bits, d(sym + 1, off + off_delta));
-        }
-      }
-    }
-
-    size_t sym = n;
-    size_t off = 1U << precision;
-
-    while (sym-- > 0) {
-      assert(off > 0);
-      for (size_t bits = min_limit[sym]; bits <= max_limit[sym]; bits++) {
-        size_t off_delta = 1U << (precision - bits);
-        if (off_delta <= off &&
-            d(sym + 1, off) == d(sym, off - off_delta) + freqs[sym] * bits) {
-          off -= off_delta;
-          nbits[sym] = bits;
-          break;
-        }
-      }
+    const size_t max_off =
+        target_slots ? target_slots : (size_t(1) << precision);
+    const size_t total_elems = (max_off + 1) * (n + 1);
+    constexpr size_t kMaxStackElems = 34 * 242;
+    if (total_elems <= kMaxStackElems && precision > 0 &&
+        freqsum < (uint64_t(1) << 31) / precision) {
+      uint32_t stack_dp[kMaxStackElems];
+      RunCodeLengthsDP(freqs, n, min_limit, max_limit, precision, max_off,
+                       freqsum, nbits, stack_dp);
+    } else {
+      std::vector<uint64_t> heap_dp(total_elems);
+      RunCodeLengthsDP(freqs, n, min_limit, max_limit, precision, max_off,
+                       freqsum, nbits, heap_dp.data());
     }
   }
 
@@ -620,31 +648,25 @@ struct HuffmanTable {
       data[i] = collected_data[i] + kBaselineData[i];
     }
 
-    // Compute Huffman code length ensuring that all the "fake" symbols for [16,
-    // 240) and [255, 285) have their maximum length.
-    uint64_t collapsed_data[16 + 14 + 16 + 2] = {};
-    uint8_t collapsed_min_limit[16 + 14 + 16 + 2] = {};
-    uint8_t collapsed_max_limit[16 + 14 + 16 + 2];
-    for (size_t i = 0; i < 48; i++) {
-      collapsed_max_limit[i] = 8;
+    // The 15 fake symbols (14 mid groups + 1 tail group) are fixed at length 8,
+    // consuming 15 of the 256 Kraft slots. Solve DP only on the 33 free symbols
+    // over the remaining 241 slots.
+    uint64_t free_data[33];
+    uint8_t free_min[33] = {};
+    uint8_t free_max[33];
+    for (size_t i = 0; i < 33; i++) {
+      free_max[i] = 8;
     }
     for (size_t i = 0; i < 16; i++) {
-      collapsed_data[i] = data[i];
-    }
-    for (size_t i = 0; i < 14; i++) {
-      collapsed_data[16 + i] = 1;
-      collapsed_min_limit[16 + i] = 8;
+      free_data[i] = data[i];
     }
     for (size_t j = 0; j < 16; j++) {
-      collapsed_data[16 + 14 + j] += data[240 + j];
+      free_data[16 + j] = data[240 + j];
     }
-    collapsed_data[16 + 14 + 16] = 1;
-    collapsed_min_limit[16 + 14 + 16] = 8;
-    collapsed_data[16 + 14 + 16 + 1] = data[285];
+    free_data[32] = data[285];
 
-    uint8_t collapsed_nbits[48] = {};
-    ComputeCodeLengths(collapsed_data, 48, collapsed_min_limit,
-                       collapsed_max_limit, collapsed_nbits);
+    uint8_t free_nbits[33] = {};
+    ComputeCodeLengths(free_data, 33, free_min, free_max, free_nbits, 256 - 15);
 
     // Compute "extra" code lengths for symbols >= 256, except 285.
     uint8_t tail_nbits[29] = {};
@@ -658,20 +680,18 @@ struct HuffmanTable {
                        tail_nbits);
 
     for (size_t i = 0; i < 16; i++) {
-      nbits[i] = collapsed_nbits[i];
+      nbits[i] = free_nbits[i];
     }
-    for (size_t i = 0; i < 14; i++) {
-      for (size_t j = 0; j < 16; j++) {
-        nbits[(i + 1) * 16 + j] = collapsed_nbits[16 + i] + 4;
-      }
+    for (size_t i = 16; i < 240; i++) {
+      nbits[i] = kMidNBits;
     }
     for (size_t i = 0; i < 16; i++) {
-      nbits[240 + i] = collapsed_nbits[30 + i];
+      nbits[240 + i] = free_nbits[16 + i];
     }
     for (size_t i = 0; i < 29; i++) {
-      nbits[256 + i] = collapsed_nbits[46] + tail_nbits[i];
+      nbits[256 + i] = 8 + tail_nbits[i];
     }
-    nbits[285] = collapsed_nbits[47];
+    nbits[285] = free_nbits[32];
   }
 
   void ComputeCanonicalCode(const uint8_t *nbits, uint16_t *bits) {
