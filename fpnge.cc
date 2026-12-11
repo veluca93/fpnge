@@ -69,6 +69,12 @@
 #define FPNGE_COMPILE_AVX512 0
 #endif
 
+#ifdef __AVX512VBMI__
+#define FPNGE_COMPILE_AVX512VBMI 1
+#else
+#define FPNGE_COMPILE_AVX512VBMI 0
+#endif
+
 #ifdef __VPCLMULQDQ__
 #define FPNGE_COMPILE_VPCLMULQDQ 1
 #else
@@ -106,12 +112,14 @@ namespace base {
 #define FPNGE_AVX2 FPNGE_COMPILE_AVX2
 #define FPNGE_PCLMUL FPNGE_COMPILE_PCLMUL
 #define FPNGE_AVX512 FPNGE_COMPILE_AVX512
+#define FPNGE_AVX512VBMI (FPNGE_COMPILE_AVX512 && FPNGE_COMPILE_AVX512VBMI)
 #define FPNGE_VPCLMULQDQ                                                       \
   (FPNGE_COMPILE_AVX512 && FPNGE_COMPILE_PCLMUL && FPNGE_COMPILE_VPCLMULQDQ)
 #include "fpnge.cc"
 #undef FPNGE_AVX2
 #undef FPNGE_PCLMUL
 #undef FPNGE_AVX512
+#undef FPNGE_AVX512VBMI
 #undef FPNGE_VPCLMULQDQ
 } // namespace base
 
@@ -129,11 +137,13 @@ namespace avx2 {
 #define FPNGE_AVX2 1
 #define FPNGE_PCLMUL 1
 #define FPNGE_AVX512 0
+#define FPNGE_AVX512VBMI 0
 #define FPNGE_VPCLMULQDQ 0
 #include "fpnge.cc"
 #undef FPNGE_AVX2
 #undef FPNGE_PCLMUL
 #undef FPNGE_AVX512
+#undef FPNGE_AVX512VBMI
 #undef FPNGE_VPCLMULQDQ
 } // namespace avx2
 #ifdef __clang__
@@ -160,11 +170,13 @@ namespace avx512 {
 #define FPNGE_AVX2 1
 #define FPNGE_PCLMUL 1
 #define FPNGE_AVX512 1
+#define FPNGE_AVX512VBMI (FPNGE_COMPILE_AVX512 && FPNGE_COMPILE_AVX512VBMI)
 #define FPNGE_VPCLMULQDQ (FPNGE_COMPILE_AVX512 && FPNGE_COMPILE_VPCLMULQDQ)
 #include "fpnge.cc"
 #undef FPNGE_AVX2
 #undef FPNGE_PCLMUL
 #undef FPNGE_AVX512
+#undef FPNGE_AVX512VBMI
 #undef FPNGE_VPCLMULQDQ
 } // namespace avx512
 #ifdef __clang__
@@ -211,6 +223,7 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
 #define FPNGE_AVX2 FPNGE_COMPILE_AVX2
 #define FPNGE_PCLMUL FPNGE_COMPILE_PCLMUL
 #define FPNGE_AVX512 FPNGE_COMPILE_AVX512
+#define FPNGE_AVX512VBMI (FPNGE_COMPILE_AVX512 && FPNGE_COMPILE_AVX512VBMI)
 #define FPNGE_VPCLMULQDQ                                                       \
   (FPNGE_COMPILE_AVX512 && FPNGE_COMPILE_PCLMUL && FPNGE_COMPILE_VPCLMULQDQ)
 #endif // FPNGE_ENABLE_DYNAMIC_DISPATCH
@@ -520,6 +533,12 @@ struct HuffmanTable {
   alignas(16) uint8_t first16_saved_nbits[16];
   alignas(16) uint8_t last16_saved_nbits_rev[16];
 
+#if FPNGE_AVX512VBMI
+  alignas(64) uint8_t short_nbits_lut[64] = {};
+  alignas(64) uint8_t short_bits_lut[64] = {};
+  alignas(64) uint8_t short_saved_lut[64] = {};
+#endif
+
   static constexpr uint8_t kMidNBits = 12;
 
   alignas(16) uint8_t mid_lowbits[16];
@@ -679,6 +698,12 @@ struct HuffmanTable {
       last16_nbits_rev[i] = nbits[255 - i];
       first16_saved_nbits[i] = kMidNBits - nbits[i];
       last16_saved_nbits_rev[i] = kMidNBits - nbits[255 - i];
+#if FPNGE_AVX512VBMI
+      short_nbits_lut[i] = nbits[240 + i];
+      short_nbits_lut[16 + i] = nbits[i];
+      short_saved_lut[i] = kMidNBits - nbits[240 + i];
+      short_saved_lut[16 + i] = first16_saved_nbits[i];
+#endif
     }
     mid_nbits = nbits[16];
     assert(mid_nbits == kMidNBits);
@@ -709,6 +734,10 @@ struct HuffmanTable {
     for (size_t i = 0; i < 16; i++) {
       first16_bits[i] = bits[i];
       last16_bits_rev[i] = bits[255 - i];
+#if FPNGE_AVX512VBMI
+      short_bits_lut[i] = bits[240 + i];
+      short_bits_lut[16 + i] = bits[i];
+#endif
     }
     mid_lowbits[0] = mid_lowbits[15] = 0;
     for (size_t i = 16; i < 240; i += 16) {
@@ -1269,12 +1298,18 @@ static FORCE_INLINE void ForAllRLESymbols(size_t length, CB &&cb) {
 
 struct CostLuts {
   using S = DefaultSimd;
+#if FPNGE_AVX512VBMI
+  __m512i short_saved;
+  explicit FORCE_INLINE CostLuts(const HuffmanTable &table)
+      : short_saved(S::load(table.short_saved_lut)) {}
+#else
   Vec first16_saved, last16_saved_rev;
   explicit FORCE_INLINE CostLuts(const HuffmanTable &table)
       : first16_saved(S::bcast128(
             _mm_load_si128((const __m128i *)table.first16_saved_nbits))),
         last16_saved_rev(S::bcast128(
             _mm_load_si128((const __m128i *)table.last16_saved_nbits_rev))) {}
+#endif
 };
 
 template <bool is_partial>
@@ -1282,6 +1317,16 @@ static FORCE_INLINE void AddSavedCost(Vec bytes, size_t bytes_in_vec,
                                       const CostLuts &luts, Vec &saved_direct,
                                       size_t &non_rle_bytes) {
   using S = DefaultSimd;
+#if FPNGE_AVX512VBMI
+  auto shifted = S::add_epi8(bytes, S::set1_epi8(16));
+  __mmask64 is_short = _mm512_cmplt_epu8_mask(shifted, S::set1_epi8(32));
+  if (is_partial) {
+    assert(bytes_in_vec >= 1 && bytes_in_vec <= S::kWidth);
+    is_short &= S::active_mask(bytes_in_vec);
+  }
+  auto saved =
+      _mm512_maskz_permutexvar_epi8(is_short, shifted, luts.short_saved);
+#else
   auto idx_lo = S::adds_epu8(bytes, S::set1_epi8(0x70));
   auto idx_hi =
       S::adds_epu8(S::bit_xor(bytes, S::set1_epi8(-1)), S::set1_epi8(0x70));
@@ -1305,6 +1350,7 @@ static FORCE_INLINE void AddSavedCost(Vec bytes, size_t bytes_in_vec,
   }
   auto saved = S::bit_or(S::shuffle_epi8(luts.first16_saved, idx_lo),
                          S::shuffle_epi8(luts.last16_saved_rev, idx_hi));
+#endif
 #endif
   saved_direct = S::add_epi32(saved_direct, S::sad_epu8(saved, S::setzero()));
   non_rle_bytes += is_partial ? bytes_in_vec : S::kWidth;
@@ -1753,6 +1799,60 @@ template <size_t W = kSimdWidth> struct EncodeLuts {
 #endif
   }
 };
+
+#if FPNGE_AVX512VBMI
+template <> struct EncodeLuts<64> {
+  using S = Simd<64>;
+  using V = __m512i;
+  V short_nbits, short_bits;
+  V mid_lowbits, bitrev;
+
+  explicit FORCE_INLINE EncodeLuts(const HuffmanTable &table)
+      : short_nbits(S::load(table.short_nbits_lut)),
+        short_bits(S::load(table.short_bits_lut)),
+        mid_lowbits(
+            S::bcast128(_mm_load_si128((const __m128i *)table.mid_lowbits))),
+        bitrev(S::bcast128(
+            _mm_load_si128((const __m128i *)kBitReverseNibbleLookup))) {}
+
+  template <bool is_partial>
+  FORCE_INLINE bool Lookup(V bytes, size_t bytes_in_vec, V &nbits, V &bits_lo,
+                           V &bits_hi) const {
+    auto shifted = S::add_epi8(bytes, S::set1_epi8(16));
+    __mmask64 is_short = _mm512_cmplt_epu8_mask(shifted, S::set1_epi8(32));
+    __mmask64 active = S::kAllMask;
+    if (is_partial) {
+      assert(bytes_in_vec >= 1 && bytes_in_vec <= 64);
+      active = S::active_mask(bytes_in_vec);
+      is_short &= active;
+    }
+    bits_lo = _mm512_maskz_permutexvar_epi8(is_short, shifted, short_bits);
+    __mmask64 is_mid_mask = active & ~is_short;
+    if (is_mid_mask != 0) {
+      if (is_partial) {
+        nbits = _mm512_maskz_permutexvar_epi8(is_short, shifted, short_nbits);
+        nbits = S::mask_mov_epi8(nbits, is_mid_mask,
+                                 S::set1_epi8(HuffmanTable::kMidNBits));
+      } else {
+        nbits = _mm512_mask_permutexvar_epi8(
+            S::set1_epi8(HuffmanTable::kMidNBits), is_short, shifted,
+            short_nbits);
+      }
+      auto idx_mid_lo =
+          S::bit_and(S::srli_epi16<4>(bytes), S::set1_epi8(0x0F));
+      auto idx_mid_hi = S::bit_and(bytes, S::set1_epi8(0x0F));
+      bits_lo =
+          S::mask_shuffle_epi8(bits_lo, is_mid_mask, mid_lowbits, idx_mid_lo);
+      bits_hi = S::maskz_shuffle_epi8(is_mid_mask, bitrev, idx_mid_hi);
+      return true;
+    }
+    nbits = is_partial
+                ? _mm512_maskz_permutexvar_epi8(is_short, shifted, short_nbits)
+                : _mm512_permutexvar_epi8(shifted, short_nbits);
+    return false;
+  }
+};
+#endif
 
 template <bool is_partial, size_t W = kSimdWidth>
 static FORCE_INLINE void
