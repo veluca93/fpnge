@@ -36,14 +36,17 @@ run_superfast() {
 FAILURES=0
 CASES=0
 
+TMPDIR_TEST=$(mktemp -d)
+trap 'rm -rf "$TMPDIR_TEST"' EXIT
+
 run_testcase() {
-  run_$1 $2 /tmp/fast.png
-  compare -metric pae $FILE /tmp/fast.png null: 2> /tmp/pae && status=0 || status=1 
-  if [ $status == 0 ]
+  "run_$1" "$2" "$TMPDIR_TEST/fast.png"
+  compare -metric pae "$FILE" "$TMPDIR_TEST/fast.png" null: 2> "$TMPDIR_TEST/pae" && status=0 || status=1
+  if [ "$status" -eq 0 ]
   then
     echo -e "\033[0;32m$1 $2\033[;m"
   else
-    echo -e "\033[1;31m$1 $2\033[;m: $(cat /tmp/pae)"
+    echo -e "\033[1;31m$1 $2\033[;m: $(cat "$TMPDIR_TEST/pae")"
     FAILURES=$((FAILURES+1))
   fi
   CASES=$((CASES+1))
@@ -52,20 +55,20 @@ run_testcase() {
 
 for BUILD in default
 do
-  prepare_$BUILD
+  "prepare_$BUILD"
   for SETTING in default approxpred fast superfast
   do
     for FILE in testdata/terminal.png $(find jxl_testdata -name '*.png')
     do
-      run_testcase $SETTING $FILE
+      run_testcase "$SETTING" "$FILE"
     done
   done
 done
 
 
-echo $CASES cases, $FAILURES failures
+echo "$CASES cases, $FAILURES failures"
 
-if [ $FAILURES -gt 0 ]
+if [ "$FAILURES" -gt 0 ]
 then
   exit 1
 fi
