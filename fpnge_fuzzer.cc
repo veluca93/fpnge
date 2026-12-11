@@ -230,11 +230,23 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
       use_default_options ? nullptr : &options);
   std::vector<uint8_t> output(alloc_size, 0);
 
+  if (alloc_size > 0) {
+    const size_t undersized = FPNGEEncode(
+        bytes_per_channel, num_channels, raw_pixels.data(), width, row_stride,
+        height, output.data(), alloc_size - 1,
+        use_default_options ? nullptr : &options);
+    if (undersized != 0) {
+      FAIL("FPNGEEncode accepted undersized output_size=%zu < alloc_size=%zu",
+           alloc_size - 1, alloc_size);
+    }
+  }
+
   const size_t encoded_size = FPNGEEncode(
       bytes_per_channel, num_channels, raw_pixels.data(), width, row_stride,
-      height, output.data(), use_default_options ? nullptr : &options);
+      height, output.data(), output.size(),
+      use_default_options ? nullptr : &options);
 
-  if (encoded_size == 0 || encoded_size + 4 > output.size()) {
+  if (encoded_size == 0 || encoded_size > output.size()) {
     FAIL("FPNGEEncode returned invalid encoded_size=%zu for buffer size=%zu",
          encoded_size, output.size());
   }
