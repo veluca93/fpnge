@@ -2468,10 +2468,10 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
   auto final_crc = crc.update_final(crc_pos, writer.out - crc_pos);
   AppendBE32(final_crc, &writer);
 
-  // IEND
-  writer.Write(32, 0);
-  writer.Write(32, 0x444e4549);
-  writer.Write(32, 0x826042ae);
+  // IEND (write exact 12 bytes without BitWriter::Write 8-byte overshoot)
+  static constexpr char kIend[12] = {0, 0, 0, 0, 'I', 'E',
+                                     'N', 'D', '\xae', '\x42', '\x60', '\x82'};
+  writer.WriteBytes(kIend, sizeof(kIend));
 
   return static_cast<size_t>(writer.out - out_start);
 }
