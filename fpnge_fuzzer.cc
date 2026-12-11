@@ -142,7 +142,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   const int cicp_colorspace =
       ((flags >> 5) & 1u) ? FPNGE_CICP_PQ : FPNGE_CICP_NONE;
   const int predictor =
-      static_cast<int>(((flags >> 6) & 7u) % (FPNGE_PREDICTOR_BEST + 1));
+      static_cast<int>(((flags >> 6) & 7u) % (FPNGE_PREDICTOR_STORED + 1));
   const size_t num_chunks = (flags >> 9) & 3u;
   const bool null_empty_chunk_ptr = ((flags >> 11) & 1u) != 0;
   const bool tile_input = ((flags >> 12) & 1u) != 0;
