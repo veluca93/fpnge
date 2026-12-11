@@ -133,7 +133,7 @@ int main(int argc, char **argv) {
     for (size_t _ = 0; _ < num_reps; _++) {
       encoded_size = FPNGEEncode(bytes_per_channel, num_c, png, width,
                                  width * num_c * bytes_per_channel, height,
-                                 encoded, &options);
+                                 encoded, alloc_size, &options);
     }
     auto stop = std::chrono::high_resolution_clock::now();
     float us =
@@ -147,7 +147,7 @@ int main(int argc, char **argv) {
   } else {
     encoded_size = FPNGEEncode(bytes_per_channel, num_c, png, width,
                                width * num_c * bytes_per_channel, height,
-                               encoded, &options);
+                               encoded, alloc_size, &options);
   }
 
   FILE *o = fopen(out, "wb");

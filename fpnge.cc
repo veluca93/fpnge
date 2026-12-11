@@ -189,7 +189,8 @@ namespace avx512 {
 } // namespace
 
 using EncodeImplFn = size_t (*)(size_t, size_t, const void *, size_t, size_t,
-                                size_t, void *, const struct FPNGEOptions *);
+                                size_t, void *, size_t,
+                                const struct FPNGEOptions *);
 
 static NOINLINE EncodeImplFn SelectEncodeImpl() {
   __builtin_cpu_init();
@@ -211,11 +212,11 @@ static NOINLINE EncodeImplFn SelectEncodeImpl() {
 
 extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
                               const void *data, size_t width, size_t row_stride,
-                              size_t height, void *output,
+                              size_t height, void *output, size_t output_size,
                               const struct FPNGEOptions *options) {
   static const EncodeImplFn impl = SelectEncodeImpl();
   return impl(bytes_per_channel, num_channels, data, width, row_stride, height,
-              output, options);
+              output, output_size, options);
 }
 
 #undef FPNGE_SELF_INCLUDE
@@ -2329,8 +2330,13 @@ static NOINLINE size_t FPNGEEncodeImpl(size_t bytes_per_channel,
 extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
 #endif
                               const void *data, size_t width, size_t row_stride,
-                              size_t height, void *output,
+                              size_t height, void *output, size_t output_size,
                               const struct FPNGEOptions *options) {
+  size_t required_output = FPNGEOutputAllocSize(
+      bytes_per_channel, num_channels, width, height, options);
+  if (required_output == 0 || output_size < required_output) {
+    return 0;
+  }
   assert(bytes_per_channel == 1 || bytes_per_channel == 2);
   assert(num_channels != 0 && num_channels <= 4);
   size_t bytes_per_line = bytes_per_channel * num_channels * width;

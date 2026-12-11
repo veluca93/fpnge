@@ -83,10 +83,11 @@ inline void FPNGEFillOptions(struct FPNGEOptions *options, int level,
 }
 
 // bytes_per_channel = 1/2 for 8-bit and 16-bit. num_channels: 1/2/3/4
-// (G/GA/RGB/RGBA)
+// (G/GA/RGB/RGBA). Returns 0 on invalid arguments, insufficient output_size,
+// or if the encoded IDAT payload exceeds the PNG 2^31 - 1 byte chunk size limit.
 size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
                    const void *data, size_t width, size_t row_stride,
-                   size_t height, void *output,
+                   size_t height, void *output, size_t output_size,
                    const struct FPNGEOptions *options);
 
 // Computes an upper bound on the output buffer size for FPNGEEncode, including
