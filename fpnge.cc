@@ -2570,7 +2570,7 @@ struct IdatWriter {
     if (static_cast<size_t>(writer.out - len_pos - 8) >= kMaxIdatChunkSize) {
       End();
       Begin();
-    } else {
+    } else if (writer.out - crc_pos >= 8192) {
       crc_pos += crc.update(crc_pos, writer.out - crc_pos);
     }
   }
