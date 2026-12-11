@@ -66,10 +66,23 @@ LodePNGColorType GetExpectedColorType(size_t num_channels) {
 std::vector<uint8_t> ConvertToExpectedRgbOrder(
     const std::vector<uint8_t> &raw_pixels, size_t row_stride, size_t width,
     size_t height, size_t bytes_per_channel, size_t num_channels,
-    FPNGEColorChannelOrder channel_order) {
+    FPNGEColorChannelOrder channel_order, FPNGEByteOrder byte_order) {
   const size_t bytes_per_pixel = bytes_per_channel * num_channels;
   const size_t bytes_per_line = bytes_per_pixel * width;
   std::vector<uint8_t> expected(bytes_per_line * height);
+  bool swap_16 = false;
+  if (bytes_per_channel == 2) {
+    if (byte_order == FPNGE_ENDIAN_LITTLE) {
+      swap_16 = true;
+    } else if (byte_order == FPNGE_ENDIAN_NATIVE) {
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) &&                \
+    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+      swap_16 = false;
+#else
+      swap_16 = true;
+#endif
+    }
+  }
 
   for (size_t y = 0; y < height; ++y) {
     const uint8_t *src_row = raw_pixels.data() + y * row_stride;
@@ -77,10 +90,7 @@ std::vector<uint8_t> ConvertToExpectedRgbOrder(
 
     if (channel_order == FPNGE_ORDER_RGB || num_channels <= 2) {
       std::memcpy(dst_row, src_row, bytes_per_line);
-      continue;
-    }
-
-    if (bytes_per_channel == 1) {
+    } else if (bytes_per_channel == 1) {
       for (size_t x = 0; x < width; ++x) {
         const uint8_t *src_pixel = src_row + x * num_channels;
         uint8_t *dst_pixel = dst_row + x * num_channels;
@@ -105,6 +115,12 @@ std::vector<uint8_t> ConvertToExpectedRgbOrder(
           dst_pixel[6] = src_pixel[6];
           dst_pixel[7] = src_pixel[7];
         }
+      }
+    }
+
+    if (swap_16) {
+      for (size_t i = 0; i < bytes_per_line; i += 2) {
+        std::swap(dst_row[i], dst_row[i + 1]);
       }
     }
   }
@@ -133,6 +149,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   const size_t size_mode = (flags >> 13) & 15u;
   const int huffman_sample = static_cast<int>((flags >> 17) & 127u);
   const uint8_t fill_byte = static_cast<uint8_t>((flags >> 24) & 0xFFu);
+  const FPNGEByteOrder byte_order = static_cast<FPNGEByteOrder>(
+      fdp.ConsumeIntegralInRange<int>(FPNGE_ENDIAN_BIG, FPNGE_ENDIAN_NATIVE));
 
   size_t width = 1;
   size_t height = 1;
@@ -160,6 +178,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     options.predictor = static_cast<char>(predictor);
     options.huffman_sample = static_cast<char>(huffman_sample);
     options.channel_order = static_cast<char>(channel_order);
+    options.byte_order = static_cast<char>(byte_order);
 
     if (cicp_colorspace == FPNGE_CICP_PQ) {
       expected_ancillary.push_back(
@@ -363,9 +382,11 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
       (!use_default_options && options.channel_order == FPNGE_ORDER_BGR)
           ? FPNGE_ORDER_BGR
           : FPNGE_ORDER_RGB;
+  const FPNGEByteOrder expected_byte_order =
+      !use_default_options ? byte_order : FPNGE_ENDIAN_BIG;
   const std::vector<uint8_t> expected_pixels = ConvertToExpectedRgbOrder(
       raw_pixels, row_stride, width, height, bytes_per_channel, num_channels,
-      expected_order);
+      expected_order, expected_byte_order);
 
   if (decoded_pixels != expected_pixels) {
     for (size_t i = 0; i < expected_pixels.size(); ++i) {

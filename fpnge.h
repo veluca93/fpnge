@@ -36,6 +36,12 @@ enum FPNGEColorChannelOrder {
   FPNGE_ORDER_BGR,
 };
 
+enum FPNGEByteOrder {
+  FPNGE_ENDIAN_BIG = 0,
+  FPNGE_ENDIAN_LITTLE = 1,
+  FPNGE_ENDIAN_NATIVE = 2,
+};
+
 struct FPNGEAdditionalChunk {
   char name[4];
   const char *data;
@@ -47,6 +53,7 @@ struct FPNGEOptions {
   char huffman_sample;  // 0-127: how much of the image to sample
   char cicp_colorspace; // FPNGECicpColorspace
   char channel_order;   // FPNGEColorChannelOrder
+  char byte_order;      // FPNGEByteOrder (for 16-bit input)
   int num_additional_chunks;
   const struct FPNGEAdditionalChunk *additional_chunks;
 };
@@ -62,6 +69,7 @@ inline void FPNGEFillOptions(struct FPNGEOptions *options, int level,
   options->num_additional_chunks = 0;
   options->additional_chunks = NULL;
   options->channel_order = FPNGE_ORDER_RGB;
+  options->byte_order = FPNGE_ENDIAN_BIG;
   switch (level) {
   case 1:
     options->predictor = 2;
@@ -83,8 +91,10 @@ inline void FPNGEFillOptions(struct FPNGEOptions *options, int level,
 }
 
 // bytes_per_channel = 1/2 for 8-bit and 16-bit. num_channels: 1/2/3/4
-// (G/GA/RGB/RGBA). Returns 0 on invalid arguments, insufficient output_size,
-// or if the encoded IDAT payload exceeds the PNG 2^31 - 1 byte chunk size limit.
+// (G/GA/RGB/RGBA). 16-bit inputs default to big-endian (PNG network order)
+// and can be configured via options->byte_order.
+// Returns 0 on invalid arguments, insufficient output_size, or if the encoded
+// IDAT payload exceeds the PNG 2^31 - 1 byte chunk size limit.
 size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
                    const void *data, size_t width, size_t row_stride,
                    size_t height, void *output, size_t output_size,
