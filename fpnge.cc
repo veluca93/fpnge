@@ -1688,8 +1688,8 @@ SelectPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
   }
 
   assert(options->predictor == FPNGE_PREDICTOR_BEST);
-  uint8_t predictor;
-  size_t best_cost = ~0U;
+  uint8_t predictor = 4;
+  size_t best_cost = ~size_t{0};
   TryPredictor<1, /*store_pred=*/false>(bytes_per_line, current_row_buf,
                                         top_buf, left_buf, topleft_buf, nullptr,
                                         table, best_cost, predictor);
@@ -2357,12 +2357,14 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
     return 0;
   }
 
-  struct FPNGEOptions default_options;
+  struct FPNGEOptions effective_options;
   if (options == nullptr) {
-    FPNGEFillOptions(&default_options, FPNGE_COMPRESS_LEVEL_DEFAULT,
+    FPNGEFillOptions(&effective_options, FPNGE_COMPRESS_LEVEL_DEFAULT,
                      FPNGE_CICP_NONE);
-    options = &default_options;
+  } else {
+    effective_options = *options;
   }
+  options = &effective_options;
 
   // options sanity check
   if (options->predictor < 0 || options->predictor > FPNGE_PREDICTOR_BEST ||
@@ -2372,6 +2374,10 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
       (options->cicp_colorspace != FPNGE_CICP_NONE &&
        options->cicp_colorspace != FPNGE_CICP_PQ)) {
     return 0;
+  }
+  // Keep 32-bit predictor cost accumulators well below INT32_MAX/UINT32_MAX.
+  if (effective_options.predictor > 4 && bytes_per_line >= (size_t{1} << 27)) {
+    effective_options.predictor = FPNGE_PREDICTOR_FIXED_PAETH;
   }
   for (int i = 0; i < options->num_additional_chunks; i++) {
     const FPNGEAdditionalChunk &chunk = options->additional_chunks[i];
