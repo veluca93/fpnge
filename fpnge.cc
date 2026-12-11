@@ -2183,7 +2183,7 @@ CollectSymbolCounts(size_t bytes_per_line, const unsigned char *current_row_buf,
   if (options->predictor == FPNGE_PREDICTOR_APPROX) {
     // filter selection here seems to be slightly more effective when using the
     // approximate selector; more investigation is probably warranted
-    HuffmanTable dummy_table;
+    static const HuffmanTable dummy_table;
     uint8_t predictor =
         SelectPredictor(bytes_per_line, current_row_buf, top_buf, left_buf,
                         topleft_buf, paeth_data, dummy_table, options);
