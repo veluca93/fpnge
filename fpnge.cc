@@ -2211,14 +2211,46 @@ static void WriteHeader(size_t width, size_t height, size_t bytes_per_channel,
   }
 }
 
+static FORCE_INLINE bool ShouldSwap16(size_t bytes_per_channel,
+                                      char byte_order) {
+  if (bytes_per_channel != 2)
+    return false;
+  if (byte_order == FPNGE_ENDIAN_LITTLE)
+    return true;
+  if (byte_order == FPNGE_ENDIAN_NATIVE) {
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) &&                \
+    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    return false;
+#else
+    return true;
+#endif
+  }
+  return false;
+}
+
 void CopyRow(unsigned char *dst, const unsigned char *src, size_t nb_channels,
              size_t bytes_per_channel, FPNGEColorChannelOrder order,
-             size_t width) {
+             bool swap_16, size_t width) {
+  using S = DefaultSimd;
   if (order == FPNGE_ORDER_RGB || nb_channels <= 2) {
-    memcpy(dst, src, nb_channels * bytes_per_channel * width);
+    if (!swap_16) {
+      memcpy(dst, src, nb_channels * bytes_per_channel * width);
+      return;
+    }
+    const size_t nbytes = nb_channels * 2 * width;
+    const auto swap_mask = S::bcast128(
+        _mm_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14));
+    size_t i = 0;
+    for (; i + S::kWidth <= nbytes; i += S::kWidth) {
+      auto vec = S::loadu(src + i);
+      S::storeu(dst + i, S::shuffle_epi8(vec, swap_mask));
+    }
+    for (; i < nbytes; i += 2) {
+      dst[i] = src[i + 1];
+      dst[i + 1] = src[i];
+    }
     return;
   }
-  using S = DefaultSimd;
   size_t x = 0;
   if (nb_channels == 4 && bytes_per_channel == 1) {
     for (; x + S::kWidth / 4 <= width; x += S::kWidth / 4) {
@@ -2229,11 +2261,15 @@ void CopyRow(unsigned char *dst, const unsigned char *src, size_t nb_channels,
       S::storeu(dst + x * 4, shuf);
     }
   } else if (nb_channels == 4 && bytes_per_channel == 2) {
+    const auto shuf_mask =
+        swap_16
+            ? S::bcast128(_mm_setr_epi8(5, 4, 3, 2, 1, 0, 7, 6, 13, 12, 11, 10,
+                                        9, 8, 15, 14))
+            : S::bcast128(_mm_setr_epi8(4, 5, 2, 3, 0, 1, 6, 7, 12, 13, 10, 11,
+                                        8, 9, 14, 15));
     for (; x + S::kWidth / 8 <= width; x += S::kWidth / 8) {
       auto vec = S::loadu(src + x * 8);
-      auto shuf = S::shuffle_epi8(
-          vec, S::bcast128(_mm_setr_epi8(4, 5, 2, 3, 0, 1, 6, 7, 12, 13, 10, 11,
-                                         8, 9, 14, 15)));
+      auto shuf = S::shuffle_epi8(vec, shuf_mask);
       S::storeu(dst + x * 8, shuf);
     }
   } else if (nb_channels == 3 && bytes_per_channel == 1) {
@@ -2268,6 +2304,8 @@ void CopyRow(unsigned char *dst, const unsigned char *src, size_t nb_channels,
       _mm_storeu_si128((__m128i *)(dst + x * 3 + 32), shuf3);
     }
   } else if (nb_channels == 3 && bytes_per_channel == 2) {
+    const auto swap128 =
+        _mm_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
     for (; x + 8 <= width; x += 8) {
       auto vec1 = _mm_loadu_si128((__m128i *)(src + x * 6));
       auto vec2 = _mm_loadu_si128((__m128i *)(src + x * 6 + 16));
@@ -2293,12 +2331,18 @@ void CopyRow(unsigned char *dst, const unsigned char *src, size_t nb_channels,
           _mm_setr_epi8(0, 1, -1, -1, 8, 9, 6, 7, 4, 5, 14, 15, 12, 13, 10, 11);
       auto shuf3 = _mm_or_si128(_mm_shuffle_epi8(vec2, s3b),
                                 _mm_shuffle_epi8(vec3, s3c));
+      if (swap_16) {
+        shuf1 = _mm_shuffle_epi8(shuf1, swap128);
+        shuf2 = _mm_shuffle_epi8(shuf2, swap128);
+        shuf3 = _mm_shuffle_epi8(shuf3, swap128);
+      }
 
       _mm_storeu_si128((__m128i *)(dst + x * 6), shuf1);
       _mm_storeu_si128((__m128i *)(dst + x * 6 + 16), shuf2);
       _mm_storeu_si128((__m128i *)(dst + x * 6 + 32), shuf3);
     }
   }
+  const size_t lo = swap_16 ? 1 : 0, hi = swap_16 ? 0 : 1;
   for (; x < width; x++) {
     if (nb_channels == 3 && bytes_per_channel == 1) {
       dst[x * 3] = src[x * 3 + 2];
@@ -2306,12 +2350,12 @@ void CopyRow(unsigned char *dst, const unsigned char *src, size_t nb_channels,
       dst[x * 3 + 2] = src[x * 3];
     }
     if (nb_channels == 3 && bytes_per_channel == 2) {
-      dst[x * 6] = src[x * 6 + 4];
-      dst[x * 6 + 1] = src[x * 6 + 5];
-      dst[x * 6 + 2] = src[x * 6 + 2];
-      dst[x * 6 + 3] = src[x * 6 + 3];
-      dst[x * 6 + 4] = src[x * 6];
-      dst[x * 6 + 5] = src[x * 6 + 1];
+      dst[x * 6] = src[x * 6 + 4 + lo];
+      dst[x * 6 + 1] = src[x * 6 + 4 + hi];
+      dst[x * 6 + 2] = src[x * 6 + 2 + lo];
+      dst[x * 6 + 3] = src[x * 6 + 2 + hi];
+      dst[x * 6 + 4] = src[x * 6 + lo];
+      dst[x * 6 + 5] = src[x * 6 + hi];
     }
     if (nb_channels == 4 && bytes_per_channel == 1) {
       dst[x * 4] = src[x * 4 + 2];
@@ -2320,14 +2364,14 @@ void CopyRow(unsigned char *dst, const unsigned char *src, size_t nb_channels,
       dst[x * 4 + 3] = src[x * 4 + 3];
     }
     if (nb_channels == 4 && bytes_per_channel == 2) {
-      dst[x * 8] = src[x * 8 + 4];
-      dst[x * 8 + 1] = src[x * 8 + 5];
-      dst[x * 8 + 2] = src[x * 8 + 2];
-      dst[x * 8 + 3] = src[x * 8 + 3];
-      dst[x * 8 + 4] = src[x * 8];
-      dst[x * 8 + 5] = src[x * 8 + 1];
-      dst[x * 8 + 6] = src[x * 8 + 6];
-      dst[x * 8 + 7] = src[x * 8 + 7];
+      dst[x * 8] = src[x * 8 + 4 + lo];
+      dst[x * 8 + 1] = src[x * 8 + 4 + hi];
+      dst[x * 8 + 2] = src[x * 8 + 2 + lo];
+      dst[x * 8 + 3] = src[x * 8 + 2 + hi];
+      dst[x * 8 + 4] = src[x * 8 + lo];
+      dst[x * 8 + 5] = src[x * 8 + hi];
+      dst[x * 8 + 6] = src[x * 8 + 6 + lo];
+      dst[x * 8 + 7] = src[x * 8 + 6 + hi];
     }
   }
 }
@@ -2371,10 +2415,13 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
       static_cast<unsigned char>(options->huffman_sample) > 127 ||
       (options->channel_order != FPNGE_ORDER_RGB &&
        options->channel_order != FPNGE_ORDER_BGR) ||
+      options->byte_order < FPNGE_ENDIAN_BIG ||
+      options->byte_order > FPNGE_ENDIAN_NATIVE ||
       (options->cicp_colorspace != FPNGE_CICP_NONE &&
        options->cicp_colorspace != FPNGE_CICP_PQ)) {
     return 0;
   }
+  const bool swap_16 = ShouldSwap16(bytes_per_channel, options->byte_order);
   // Keep 32-bit predictor cost accumulators well below INT32_MAX/UINT32_MAX.
   if (effective_options.predictor > 4 && bytes_per_line >= (size_t{1} << 27)) {
     effective_options.predictor = FPNGE_PREDICTOR_FIXED_PAETH;
@@ -2459,7 +2506,7 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
         top_buf - bytes_per_channel * num_channels;
 
     CopyRow(current_row_buf, current_row_in, num_channels, bytes_per_channel,
-            (FPNGEColorChannelOrder)options->channel_order, width);
+            (FPNGEColorChannelOrder)options->channel_order, swap_16, width);
     if (y == y0 && y != 0) {
       continue;
     }
@@ -2492,7 +2539,7 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
         top_buf - bytes_per_channel * num_channels;
 
     CopyRow(current_row_buf, current_row_in, num_channels, bytes_per_channel,
-            (FPNGEColorChannelOrder)options->channel_order, width);
+            (FPNGEColorChannelOrder)options->channel_order, swap_16, width);
 
     EncodeOneRow(bytes_per_line, current_row_buf, top_buf, left_buf,
                  topleft_buf, aligned_pdata_ptr, huffman_table, s1, s2, &writer,
