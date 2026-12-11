@@ -2703,12 +2703,22 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
     aligned_buf_ptr += kSimdWidth - buf_misalign;
   }
 
-  std::vector<unsigned char> pdata_buf(bytes_per_line_buf + kSimdWidth - 1);
-  unsigned char *aligned_pdata_ptr = pdata_buf.data();
-  uintptr_t pdata_misalign =
-      reinterpret_cast<uintptr_t>(aligned_pdata_ptr) & (kSimdWidth - 1);
-  if (pdata_misalign != 0) {
-    aligned_pdata_ptr += kSimdWidth - pdata_misalign;
+  alignas(kSimdWidth) unsigned char stack_pdata[4096];
+  std::vector<unsigned char> pdata_buf;
+  unsigned char *aligned_pdata_ptr = nullptr;
+  if (options->predictor == FPNGE_PREDICTOR_APPROX ||
+      options->predictor == FPNGE_PREDICTOR_BEST) {
+    if (bytes_per_line_buf <= sizeof(stack_pdata)) {
+      aligned_pdata_ptr = stack_pdata;
+    } else {
+      pdata_buf.resize(bytes_per_line_buf + kSimdWidth - 1);
+      aligned_pdata_ptr = pdata_buf.data();
+      uintptr_t pdata_misalign =
+          reinterpret_cast<uintptr_t>(aligned_pdata_ptr) & (kSimdWidth - 1);
+      if (pdata_misalign != 0) {
+        aligned_pdata_ptr += kSimdWidth - pdata_misalign;
+      }
+    }
   }
 
   uint64_t symbol_counts[286] = {};
