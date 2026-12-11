@@ -932,7 +932,9 @@ public:
       auto xmm_shl = _mm_loadu_si128((__m128i *)(pshufb_shf_table + len));
       auto xmm_shr = _mm_xor_si128(xmm_shl, _mm_set1_epi8(-128));
 
-      auto t0 = _mm_loadu_si128((__m128i *)data);
+      alignas(16) uint8_t tail[16] = {};
+      memcpy(tail, data, len);
+      auto t0 = _mm_load_si128(reinterpret_cast<const __m128i *>(tail));
       auto t1 = _mm_shuffle_epi8(x0, xmm_shl);
 
       x0 = _mm_or_si128(_mm_shuffle_epi8(x0, xmm_shr),
