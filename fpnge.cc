@@ -419,9 +419,6 @@ template <> struct Simd<32> {
     (defined(__GNUC__) && __GNUC__ >= 10) ||                                   \
     (defined(_MSC_VER) && _MSC_VER >= 1910)
     return _mm256_zextsi128_si256(v);
-#elif defined(__OPTIMIZE__)
-    // technically incorrect, but should work fine most of the time
-    return _mm256_castsi128_si256(v);
 #else
     // _mm256_insert_epi32 is unavailable on MSVC 19.0, so prefer the following
     return _mm256_inserti128_si256(_mm256_setzero_si256(), v, 0);
