@@ -89,11 +89,50 @@ size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
                    size_t height, void *output,
                    const struct FPNGEOptions *options);
 
+// Computes an upper bound on the output buffer size for FPNGEEncode, including
+// any additional_chunks when options != NULL. Returns 0 on invalid parameters
+// or size_t overflow.
 inline size_t FPNGEOutputAllocSize(size_t bytes_per_channel,
                                    size_t num_channels, size_t width,
-                                   size_t height) {
+                                   size_t height,
+                                   const struct FPNGEOptions *options) {
+  if ((bytes_per_channel != 1 && bytes_per_channel != 2) ||
+      num_channels == 0 || num_channels > 4 || width == 0 ||
+      width > (size_t)0x7FFFFFFFu || height == 0 ||
+      height > (size_t)0x7FFFFFFFu) {
+    return 0;
+  }
+  size_t max_sz = ~(size_t)0;
+  size_t bpp = bytes_per_channel * num_channels;
+  if (width > (max_sz - 1) / (2 * bpp)) {
+    return 0;
+  }
+  size_t row_bound = 2 * bpp * width + 1;
+  if (height > (max_sz - 1024) / row_bound) {
+    return 0;
+  }
   // likely an overestimate
-  return 1024 + (2 * bytes_per_channel * width * num_channels + 1) * height;
+  size_t total = 1024 + row_bound * height;
+  if (options == NULL) {
+    return total;
+  }
+  if (options->num_additional_chunks < 0 ||
+      (options->num_additional_chunks > 0 &&
+       options->additional_chunks == NULL)) {
+    return 0;
+  }
+  for (int i = 0; i < options->num_additional_chunks; i++) {
+    int data_size = options->additional_chunks[i].data_size;
+    if (data_size < 0 || (size_t)data_size > (size_t)0x7FFFFFFFu) {
+      return 0;
+    }
+    size_t chunk_bytes = 12 + (size_t)data_size;
+    if (chunk_bytes > max_sz - total) {
+      return 0;
+    }
+    total += chunk_bytes;
+  }
+  return total;
 }
 
 #ifdef __cplusplus
