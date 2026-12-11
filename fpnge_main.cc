@@ -11,6 +11,8 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+#include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,7 +51,17 @@ int main(int argc, char **argv) {
     if (opt >= '1' && opt <= '0' + FPNGE_COMPRESS_LEVEL_BEST) {
       comp_level = opt - '0';
     } else if (opt == 'r') {
-      num_reps = atoi(argv[arg_p] + 2);
+      const char *val = argv[arg_p] + 2;
+      if (*val == '\0' || *val == '-') {
+        return print_usage(argv[0]);
+      }
+      errno = 0;
+      char *end = nullptr;
+      unsigned long long parsed = strtoull(val, &end, 10);
+      if (errno == ERANGE || end == val || *end != '\0' || parsed > SIZE_MAX) {
+        return print_usage(argv[0]);
+      }
+      num_reps = static_cast<size_t>(parsed);
     } else if (opt == 'p' && argv[arg_p][2] == 'q') {
       cicp_colorspace = FPNGE_CICP_PQ;
     } else {
@@ -71,13 +83,30 @@ int main(int argc, char **argv) {
     fprintf(stderr, "error opening %s: %s\n", in, strerror(errno));
     return 1;
   }
-  fseek(infile, 0, SEEK_END);
-  std::vector<unsigned char> in_data(ftell(infile));
-  fseek(infile, 0, SEEK_SET);
-  if (fread(in_data.data(), 1, in_data.size(), infile) != in_data.size()) {
-    fprintf(stderr, "error reading from %s: %s\n", in, strerror(errno));
-    exit(1);
+  if (fseek(infile, 0, SEEK_END) != 0) {
+    fprintf(stderr, "error seeking %s: %s\n", in, strerror(errno));
+    fclose(infile);
+    return 1;
   }
+  long file_size = ftell(infile);
+  if (file_size < 0) {
+    fprintf(stderr, "error telling size of %s: %s\n", in, strerror(errno));
+    fclose(infile);
+    return 1;
+  }
+  if (fseek(infile, 0, SEEK_SET) != 0) {
+    fprintf(stderr, "error rewinding %s: %s\n", in, strerror(errno));
+    fclose(infile);
+    return 1;
+  }
+  std::vector<unsigned char> in_data(static_cast<size_t>(file_size));
+  if (!in_data.empty() &&
+      fread(in_data.data(), 1, in_data.size(), infile) != in_data.size()) {
+    fprintf(stderr, "error reading from %s: %s\n", in, strerror(errno));
+    fclose(infile);
+    return 1;
+  }
+  fclose(infile);
 
   LodePNGState state;
   lodepng_state_init(&state);
@@ -90,6 +119,7 @@ int main(int argc, char **argv) {
       lodepng_inspect(&width, &height, &state, in_data.data(), in_data.size());
   if (error) {
     fprintf(stderr, "lodepng error %u: %s\n", error, lodepng_error_text(error));
+    lodepng_state_cleanup(&state);
     return 1;
   }
 
@@ -101,6 +131,7 @@ int main(int argc, char **argv) {
   if (state.info_png.color.bitdepth > 8) {
     is_hbd = true;
   }
+  lodepng_state_cleanup(&state);
 
   if (lodepng_chunk_find_const(in_data.data() + 8,
                                in_data.data() + in_data.size(), "tRNS")) {
@@ -109,7 +140,7 @@ int main(int argc, char **argv) {
 
   size_t num_c = has_alpha ? 4 : 3;
 
-  unsigned char *png;
+  unsigned char *png = nullptr;
 
   // RGB(A) only for now.
   error = lodepng_decode_memory(
@@ -126,7 +157,17 @@ int main(int argc, char **argv) {
   size_t bytes_per_channel = is_hbd ? 2 : 1;
   size_t alloc_size =
       FPNGEOutputAllocSize(bytes_per_channel, num_c, width, height, &options);
+  if (alloc_size == 0) {
+    fprintf(stderr, "invalid image dimensions or allocation overflow\n");
+    free(png);
+    return 1;
+  }
   void *encoded = malloc(alloc_size);
+  if (!encoded) {
+    fprintf(stderr, "error allocating %zu bytes for output\n", alloc_size);
+    free(png);
+    return 1;
+  }
 
   if (num_reps > 0) {
     auto start = std::chrono::high_resolution_clock::now();
@@ -149,18 +190,29 @@ int main(int argc, char **argv) {
                                width * num_c * bytes_per_channel, height,
                                encoded, alloc_size, &options);
   }
+  if (encoded_size == 0) {
+    fprintf(stderr, "error encoding PNG\n");
+    free(png);
+    free(encoded);
+    return 1;
+  }
 
   FILE *o = fopen(out, "wb");
   if (!o) {
     fprintf(stderr, "error opening %s: %s\n", out, strerror(errno));
+    free(png);
+    free(encoded);
     return 1;
   }
-  if (fwrite(encoded, 1, encoded_size, o) != encoded_size) {
+  int write_ok = fwrite(encoded, 1, encoded_size, o) == encoded_size;
+  if (!write_ok) {
     fprintf(stderr, "error writing to %s: %s\n", out, strerror(errno));
   }
-  fclose(o);
+  if (fclose(o) != 0) {
+    write_ok = 0;
+  }
   free(png);
   free(encoded);
 
-  return 0;
+  return write_ok ? 0 : 1;
 }
