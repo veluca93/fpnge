@@ -124,8 +124,9 @@ int main(int argc, char **argv) {
 
   size_t encoded_size = 0;
   size_t bytes_per_channel = is_hbd ? 2 : 1;
-  void *encoded =
-      malloc(FPNGEOutputAllocSize(bytes_per_channel, num_c, width, height));
+  size_t alloc_size =
+      FPNGEOutputAllocSize(bytes_per_channel, num_c, width, height, &options);
+  void *encoded = malloc(alloc_size);
 
   if (num_reps > 0) {
     auto start = std::chrono::high_resolution_clock::now();

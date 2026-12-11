@@ -154,7 +154,6 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   FPNGEOptions options;
   std::vector<PngChunk> expected_ancillary;
   std::vector<FPNGEAdditionalChunk> raw_additional_chunks;
-  size_t extra_chunk_bytes = 0;
 
   if (!use_default_options) {
     FPNGEFillOptions(&options, FPNGE_COMPRESS_LEVEL_DEFAULT, cicp_colorspace);
@@ -165,7 +164,6 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (cicp_colorspace == FPNGE_CICP_PQ) {
       expected_ancillary.push_back(
           PngChunk{"cICP", std::string("\x09\x10\x00\x01", 4)});
-      extra_chunk_bytes += 32;
     }
 
     expected_ancillary.reserve(expected_ancillary.size() + num_chunks);
@@ -186,7 +184,6 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
       const size_t chunk_len = fdp.ConsumeIntegralInRange<size_t>(0, 64);
       std::string chunk_data = fdp.ConsumeBytesAsString(chunk_len);
-      extra_chunk_bytes += 12 + chunk_data.size();
       expected_ancillary.push_back(
           PngChunk{std::move(name), std::move(chunk_data)});
     }
@@ -228,9 +225,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     }
   }
 
-  const size_t alloc_size =
-      FPNGEOutputAllocSize(bytes_per_channel, num_channels, width, height) +
-      extra_chunk_bytes + 16;
+  const size_t alloc_size = FPNGEOutputAllocSize(
+      bytes_per_channel, num_channels, width, height,
+      use_default_options ? nullptr : &options);
   std::vector<uint8_t> output(alloc_size, 0);
 
   const size_t encoded_size = FPNGEEncode(
