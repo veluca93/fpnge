@@ -1893,21 +1893,18 @@ EncodeVec(typename Simd<W>::Vec bytes, size_t bytes_in_vec,
   }
 }
 
+#if FPNGE_AVX512
 static NOINLINE void EncodePartialChunk(const Vec bytes,
                                           const size_t bytes_in_vec,
                                           const HuffmanTable &table,
                                           BitWriter *__restrict writer) {
   BitWriter lw = *writer;
-#if FPNGE_AVX512
   assert(bytes_in_vec >= 1 && bytes_in_vec <= 16);
   EncodeLuts<16> luts(table);
   EncodeVec<true, 16>(_mm512_castsi512_si128(bytes), bytes_in_vec, luts, lw);
-#else
-  EncodeLuts<> luts(table);
-  EncodeVec<true>(bytes, bytes_in_vec, luts, lw);
-#endif
   *writer = lw;
 }
+#endif
 
 static FORCE_INLINE void EncodeRLELocal(size_t run, const HuffmanTable &table,
                                         BitWriter &lw) {
@@ -2042,9 +2039,13 @@ EncodeRowImpl(size_t bytes_per_line,
 
   auto encode_partial_cb = [&](const Vec bytes,
                                const size_t bytes_in_vec) FORCE_INLINE_LAMBDA {
+#if FPNGE_AVX512
     *writer = lw;
     EncodePartialChunk(bytes, bytes_in_vec, table, writer);
     lw = *writer;
+#else
+    EncodeVec<true>(bytes, bytes_in_vec, luts, lw);
+#endif
   };
 
   auto adler_chunk_cb = [&](const Vec pdata, size_t bytes_in_vec, size_t,
