@@ -1230,10 +1230,19 @@ static FORCE_INLINE void ForAllRLESymbols(size_t length, CB &&cb) {
   }
 }
 
+struct CostLuts {
+  using S = DefaultSimd;
+  Vec first16_saved, last16_saved_rev;
+  explicit FORCE_INLINE CostLuts(const HuffmanTable &table)
+      : first16_saved(S::bcast128(
+            _mm_load_si128((const __m128i *)table.first16_saved_nbits))),
+        last16_saved_rev(S::bcast128(
+            _mm_load_si128((const __m128i *)table.last16_saved_nbits_rev))) {}
+};
+
 template <bool is_partial>
 static FORCE_INLINE void AddSavedCost(Vec bytes, size_t bytes_in_vec,
-                                      Vec first16_saved_v,
-                                      Vec last16_saved_rev_v, Vec &saved_direct,
+                                      const CostLuts &luts, Vec &saved_direct,
                                       size_t &non_rle_bytes) {
   using S = DefaultSimd;
   auto idx_lo = S::adds_epu8(bytes, S::set1_epi8(0x70));
@@ -1244,11 +1253,12 @@ static FORCE_INLINE void AddSavedCost(Vec bytes, size_t bytes_in_vec,
   if (is_partial) {
     assert(bytes_in_vec >= 1 && bytes_in_vec <= S::kWidth);
     S::Mask active = S::active_mask(bytes_in_vec);
-    saved = S::bit_or(S::maskz_shuffle_epi8(active, first16_saved_v, idx_lo),
-                      S::maskz_shuffle_epi8(active, last16_saved_rev_v, idx_hi));
+    saved =
+        S::bit_or(S::maskz_shuffle_epi8(active, luts.first16_saved, idx_lo),
+                  S::maskz_shuffle_epi8(active, luts.last16_saved_rev, idx_hi));
   } else {
-    saved = S::bit_or(S::shuffle_epi8(first16_saved_v, idx_lo),
-                      S::shuffle_epi8(last16_saved_rev_v, idx_hi));
+    saved = S::bit_or(S::shuffle_epi8(luts.first16_saved, idx_lo),
+                      S::shuffle_epi8(luts.last16_saved_rev, idx_hi));
   }
 #else
   if (is_partial) {
@@ -1256,8 +1266,8 @@ static FORCE_INLINE void AddSavedCost(Vec bytes, size_t bytes_in_vec,
     idx_lo = S::bit_or(idx_lo, maskv);
     idx_hi = S::bit_or(idx_hi, maskv);
   }
-  auto saved = S::bit_or(S::shuffle_epi8(first16_saved_v, idx_lo),
-                         S::shuffle_epi8(last16_saved_rev_v, idx_hi));
+  auto saved = S::bit_or(S::shuffle_epi8(luts.first16_saved, idx_lo),
+                         S::shuffle_epi8(luts.last16_saved_rev, idx_hi));
 #endif
   saved_direct = S::add_epi32(saved_direct, S::sad_epu8(saved, S::setzero()));
   non_rle_bytes += is_partial ? bytes_in_vec : S::kWidth;
@@ -1273,18 +1283,13 @@ TryPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
   size_t cost_rle = 0;
   size_t non_rle_bytes = 0;
   Vec saved_direct = S::setzero();
-  const auto first16_saved_v =
-      S::bcast128(_mm_load_si128((const __m128i *)table.first16_saved_nbits));
-  const auto last16_saved_rev_v =
-      S::bcast128(_mm_load_si128((const __m128i *)table.last16_saved_nbits_rev));
+  const CostLuts luts(table);
   auto cost_full_cb = [&](const Vec bytes) FORCE_INLINE_LAMBDA {
-    AddSavedCost<false>(bytes, S::kWidth, first16_saved_v, last16_saved_rev_v,
-                        saved_direct, non_rle_bytes);
+    AddSavedCost<false>(bytes, S::kWidth, luts, saved_direct, non_rle_bytes);
   };
   auto cost_partial_cb = [&](const Vec bytes,
                              const size_t bytes_in_vec) FORCE_INLINE_LAMBDA {
-    AddSavedCost<true>(bytes, bytes_in_vec, first16_saved_v, last16_saved_rev_v,
-                       saved_direct, non_rle_bytes);
+    AddSavedCost<true>(bytes, bytes_in_vec, luts, saved_direct, non_rle_bytes);
   };
   auto rle_cost_cb = [&](size_t run) FORCE_INLINE_LAMBDA {
     cost_rle += table.first16_nbits[0];
@@ -1636,93 +1641,89 @@ template <size_t W = kSimdWidth> struct EncodeLuts {
             S::bcast128(_mm_load_si128((const __m128i *)table.mid_lowbits))),
         bitrev(S::bcast128(
             _mm_load_si128((const __m128i *)kBitReverseNibbleLookup))) {}
-};
 
-template <bool is_partial, size_t W = kSimdWidth>
-static FORCE_INLINE bool
-LookupHuffman(typename Simd<W>::Vec bytes, size_t bytes_in_vec,
-              const EncodeLuts<W> &luts, typename Simd<W>::Vec &nbits,
-              typename Simd<W>::Vec &bits_lo, typename Simd<W>::Vec &bits_hi) {
-  using S = Simd<W>;
+  template <bool is_partial>
+  FORCE_INLINE bool Lookup(V bytes, size_t bytes_in_vec, V &nbits, V &bits_lo,
+                           V &bits_hi) const {
 #if FPNGE_AVX512
-  auto idx_lo = S::adds_epu8(bytes, S::set1_epi8(0x70));
-  auto idx_hi =
-      S::adds_epu8(S::bit_xor(bytes, S::set1_epi8(-1)), S::set1_epi8(0x70));
-  typename S::Mask active = S::kAllMask;
-  if (is_partial) {
-    assert(bytes_in_vec >= 1 && bytes_in_vec <= W);
-    active = S::active_mask(bytes_in_vec);
-    nbits = S::bit_or(
-        S::maskz_shuffle_epi8(active, luts.first16_nbits, idx_lo),
-        S::maskz_shuffle_epi8(active, luts.last16_nbits_rev, idx_hi));
-    bits_lo = S::bit_or(
-        S::maskz_shuffle_epi8(active, luts.first16_bits, idx_lo),
-        S::maskz_shuffle_epi8(active, luts.last16_bits_rev, idx_hi));
-  } else {
-    nbits = S::bit_or(S::shuffle_epi8(luts.first16_nbits, idx_lo),
-                      S::shuffle_epi8(luts.last16_nbits_rev, idx_hi));
-    bits_lo = S::bit_or(S::shuffle_epi8(luts.first16_bits, idx_lo),
-                        S::shuffle_epi8(luts.last16_bits_rev, idx_hi));
-  }
-  typename S::Mask is_mid_mask = S::movepi8_mask(S::bit_and(idx_lo, idx_hi));
-  if (is_partial) {
-    is_mid_mask &= active;
-  }
-  if (is_mid_mask != 0) {
-    auto idx_mid_lo =
-        S::bit_and(S::template srli_epi16<4>(bytes), S::set1_epi8(0x0F));
-    auto idx_mid_hi = S::bit_and(bytes, S::set1_epi8(0x0F));
-    bits_lo = S::mask_shuffle_epi8(bits_lo, is_mid_mask, luts.mid_lowbits,
-                                   idx_mid_lo);
-    bits_hi = S::maskz_shuffle_epi8(is_mid_mask, luts.bitrev, idx_mid_hi);
-    nbits = S::mask_mov_epi8(nbits, is_mid_mask,
-                             S::set1_epi8(HuffmanTable::kMidNBits));
-    return true;
-  }
-  return false;
+    auto idx_lo = S::adds_epu8(bytes, S::set1_epi8(0x70));
+    auto idx_hi =
+        S::adds_epu8(S::bit_xor(bytes, S::set1_epi8(-1)), S::set1_epi8(0x70));
+    typename S::Mask active = S::kAllMask;
+    if (is_partial) {
+      assert(bytes_in_vec >= 1 && bytes_in_vec <= W);
+      active = S::active_mask(bytes_in_vec);
+      nbits = S::bit_or(S::maskz_shuffle_epi8(active, first16_nbits, idx_lo),
+                        S::maskz_shuffle_epi8(active, last16_nbits_rev, idx_hi));
+      bits_lo =
+          S::bit_or(S::maskz_shuffle_epi8(active, first16_bits, idx_lo),
+                    S::maskz_shuffle_epi8(active, last16_bits_rev, idx_hi));
+    } else {
+      nbits = S::bit_or(S::shuffle_epi8(first16_nbits, idx_lo),
+                        S::shuffle_epi8(last16_nbits_rev, idx_hi));
+      bits_lo = S::bit_or(S::shuffle_epi8(first16_bits, idx_lo),
+                          S::shuffle_epi8(last16_bits_rev, idx_hi));
+    }
+    typename S::Mask is_mid_mask = S::movepi8_mask(S::bit_and(idx_lo, idx_hi));
+    if (is_partial) {
+      is_mid_mask &= active;
+    }
+    if (is_mid_mask != 0) {
+      auto idx_mid_lo =
+          S::bit_and(S::template srli_epi16<4>(bytes), S::set1_epi8(0x0F));
+      auto idx_mid_hi = S::bit_and(bytes, S::set1_epi8(0x0F));
+      bits_lo =
+          S::mask_shuffle_epi8(bits_lo, is_mid_mask, mid_lowbits, idx_mid_lo);
+      bits_hi = S::maskz_shuffle_epi8(is_mid_mask, bitrev, idx_mid_hi);
+      nbits = S::mask_mov_epi8(nbits, is_mid_mask,
+                               S::set1_epi8(HuffmanTable::kMidNBits));
+      return true;
+    }
+    return false;
 #else
-  typename S::Vec maskv =
-      is_partial ? S::loadu(kMaskVec - bytes_in_vec) : S::setzero();
-  auto idx_lo = S::adds_epu8(bytes, S::set1_epi8(0x70));
-  auto idx_hi =
-      S::adds_epu8(S::bit_xor(bytes, S::set1_epi8(-1)), S::set1_epi8(0x70));
-  if (is_partial) {
-    idx_lo = S::bit_or(idx_lo, maskv);
-    idx_hi = S::bit_or(idx_hi, maskv);
-  }
+    V maskv = is_partial ? S::loadu(kMaskVec - bytes_in_vec) : S::setzero();
+    auto idx_lo = S::adds_epu8(bytes, S::set1_epi8(0x70));
+    auto idx_hi =
+        S::adds_epu8(S::bit_xor(bytes, S::set1_epi8(-1)), S::set1_epi8(0x70));
+    if (is_partial) {
+      idx_lo = S::bit_or(idx_lo, maskv);
+      idx_hi = S::bit_or(idx_hi, maskv);
+    }
 
-  nbits = S::bit_or(S::shuffle_epi8(luts.first16_nbits, idx_lo),
-                    S::shuffle_epi8(luts.last16_nbits_rev, idx_hi));
-  bits_lo = S::bit_or(S::shuffle_epi8(luts.first16_bits, idx_lo),
-                      S::shuffle_epi8(luts.last16_bits_rev, idx_hi));
-  auto is_mid = S::bit_and(idx_lo, idx_hi);
-  if (is_partial) {
-    is_mid = S::bit_andnot(maskv, is_mid);
-  }
-  if (S::movemask_epi8(is_mid) != 0) {
-    auto not_mid_bit7 = S::bit_andnot(is_mid, S::set1_epi8(-128));
-    auto idx_mid_lo = S::bit_or(
-        S::bit_and(S::template srli_epi16<4>(bytes), S::set1_epi8(0x0F)),
-        not_mid_bit7);
-    auto idx_mid_hi =
-        S::bit_or(S::bit_and(bytes, S::set1_epi8(0x0F)), not_mid_bit7);
+    nbits = S::bit_or(S::shuffle_epi8(first16_nbits, idx_lo),
+                      S::shuffle_epi8(last16_nbits_rev, idx_hi));
+    bits_lo = S::bit_or(S::shuffle_epi8(first16_bits, idx_lo),
+                        S::shuffle_epi8(last16_bits_rev, idx_hi));
+    auto is_mid = S::bit_and(idx_lo, idx_hi);
+    if (is_partial) {
+      is_mid = S::bit_andnot(maskv, is_mid);
+    }
+    if (S::movemask_epi8(is_mid) != 0) {
+      auto not_mid_bit7 = S::bit_andnot(is_mid, S::set1_epi8(-128));
+      auto idx_mid_lo = S::bit_or(
+          S::bit_and(S::template srli_epi16<4>(bytes), S::set1_epi8(0x0F)),
+          not_mid_bit7);
+      auto idx_mid_hi =
+          S::bit_or(S::bit_and(bytes, S::set1_epi8(0x0F)), not_mid_bit7);
 
-    bits_lo = S::bit_or(bits_lo, S::shuffle_epi8(luts.mid_lowbits, idx_mid_lo));
-    bits_hi = S::shuffle_epi8(luts.bitrev, idx_mid_hi);
-    nbits = S::blendv_epi8(nbits, S::set1_epi8(HuffmanTable::kMidNBits), is_mid);
-    return true;
-  }
-  return false;
+      bits_lo = S::bit_or(bits_lo, S::shuffle_epi8(mid_lowbits, idx_mid_lo));
+      bits_hi = S::shuffle_epi8(bitrev, idx_mid_hi);
+      nbits =
+          S::blendv_epi8(nbits, S::set1_epi8(HuffmanTable::kMidNBits), is_mid);
+      return true;
+    }
+    return false;
 #endif
-}
+  }
+};
 
 template <bool is_partial, size_t W = kSimdWidth>
 static FORCE_INLINE void
 EncodeVec(typename Simd<W>::Vec bytes, size_t bytes_in_vec,
           const EncodeLuts<W> &luts, BitWriter &lw) {
   typename Simd<W>::Vec nbits, bits_lo, bits_hi;
-  if (LookupHuffman<is_partial, W>(bytes, bytes_in_vec, luts, nbits, bits_lo,
-                                   bits_hi)) {
+  if (luts.template Lookup<is_partial>(bytes, bytes_in_vec, nbits, bits_lo,
+                                       bits_hi)) {
     WriteBitsLong<W>(nbits, bits_lo, bits_hi, bytes_in_vec, lw);
   } else {
     WriteBitsShort<W>(nbits, bits_lo, bytes_in_vec, lw);
