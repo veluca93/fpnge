@@ -69,6 +69,12 @@
 #define FPNGE_COMPILE_AVX512 0
 #endif
 
+#ifdef __VPCLMULQDQ__
+#define FPNGE_COMPILE_VPCLMULQDQ 1
+#else
+#define FPNGE_COMPILE_VPCLMULQDQ 0
+#endif
+
 #if FPNGE_COMPILE_AVX512 && FPNGE_COMPILE_AVX2 && defined(__BMI2__) &&         \
     FPNGE_COMPILE_PCLMUL
 #define FPNGE_NEED_AVX512_DISPATCH 0
@@ -100,10 +106,13 @@ namespace base {
 #define FPNGE_AVX2 FPNGE_COMPILE_AVX2
 #define FPNGE_PCLMUL FPNGE_COMPILE_PCLMUL
 #define FPNGE_AVX512 FPNGE_COMPILE_AVX512
+#define FPNGE_VPCLMULQDQ                                                       \
+  (FPNGE_COMPILE_AVX512 && FPNGE_COMPILE_PCLMUL && FPNGE_COMPILE_VPCLMULQDQ)
 #include "fpnge.cc"
 #undef FPNGE_AVX2
 #undef FPNGE_PCLMUL
 #undef FPNGE_AVX512
+#undef FPNGE_VPCLMULQDQ
 } // namespace base
 
 #if FPNGE_NEED_AVX2_DISPATCH
@@ -120,10 +129,12 @@ namespace avx2 {
 #define FPNGE_AVX2 1
 #define FPNGE_PCLMUL 1
 #define FPNGE_AVX512 0
+#define FPNGE_VPCLMULQDQ 0
 #include "fpnge.cc"
 #undef FPNGE_AVX2
 #undef FPNGE_PCLMUL
 #undef FPNGE_AVX512
+#undef FPNGE_VPCLMULQDQ
 } // namespace avx2
 #ifdef __clang__
 #pragma clang attribute pop
@@ -149,10 +160,12 @@ namespace avx512 {
 #define FPNGE_AVX2 1
 #define FPNGE_PCLMUL 1
 #define FPNGE_AVX512 1
+#define FPNGE_VPCLMULQDQ (FPNGE_COMPILE_AVX512 && FPNGE_COMPILE_VPCLMULQDQ)
 #include "fpnge.cc"
 #undef FPNGE_AVX2
 #undef FPNGE_PCLMUL
 #undef FPNGE_AVX512
+#undef FPNGE_VPCLMULQDQ
 } // namespace avx512
 #ifdef __clang__
 #pragma clang attribute pop
@@ -198,6 +211,8 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
 #define FPNGE_AVX2 FPNGE_COMPILE_AVX2
 #define FPNGE_PCLMUL FPNGE_COMPILE_PCLMUL
 #define FPNGE_AVX512 FPNGE_COMPILE_AVX512
+#define FPNGE_VPCLMULQDQ                                                       \
+  (FPNGE_COMPILE_AVX512 && FPNGE_COMPILE_PCLMUL && FPNGE_COMPILE_VPCLMULQDQ)
 #endif // FPNGE_ENABLE_DYNAMIC_DISPATCH
 
 #endif // !FPNGE_SELF_INCLUDE
@@ -827,12 +842,34 @@ public:
   }
   size_t update(const unsigned char *__restrict data, size_t len) {
     auto amount = len & ~63;
+#if FPNGE_VPCLMULQDQ
+    if (amount >= 64) {
+      const auto k1k2 =
+          _mm512_broadcast_i32x4(_mm_set_epi32(1, 0x54442bd4, 1, 0xc6e41596));
+      __m512i x = _mm512_castsi128_si512(x0);
+      x = _mm512_inserti32x4(x, x1, 1);
+      x = _mm512_inserti32x4(x, x2, 2);
+      x = _mm512_inserti32x4(x, x3, 3);
+      for (size_t i = 0; i < amount; i += 64) {
+        auto d =
+            _mm512_loadu_si512(reinterpret_cast<const __m512i *>(data + i));
+        x = _mm512_ternarylogic_epi32(_mm512_clmulepi64_epi128(x, k1k2, 0x01),
+                                      _mm512_clmulepi64_epi128(x, k1k2, 0x10),
+                                      d, 0x96);
+      }
+      x0 = _mm512_castsi512_si128(x);
+      x1 = _mm512_extracti32x4_epi32(x, 1);
+      x2 = _mm512_extracti32x4_epi32(x, 2);
+      x3 = _mm512_extracti32x4_epi32(x, 3);
+    }
+#else
     for (size_t i = 0; i < amount; i += 64) {
       x0 = do_one_fold(x0, _mm_loadu_si128((__m128i *)(data + i)));
       x1 = do_one_fold(x1, _mm_loadu_si128((__m128i *)(data + i + 0x10)));
       x2 = do_one_fold(x2, _mm_loadu_si128((__m128i *)(data + i + 0x20)));
       x3 = do_one_fold(x3, _mm_loadu_si128((__m128i *)(data + i + 0x30)));
     }
+#endif
     return amount;
   }
   uint32_t update_final(const unsigned char *__restrict data, size_t len) {
