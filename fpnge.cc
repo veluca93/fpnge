@@ -2126,14 +2126,23 @@ CollectSymbolCounts(size_t bytes_per_line, const unsigned char *current_row_buf,
                     const unsigned char *top_buf, const unsigned char *left_buf,
                     const unsigned char *topleft_buf, unsigned char *paeth_data,
                     uint64_t *__restrict symbol_counts,
+                    uint64_t (*__restrict striped_counts)[256],
                     const struct FPNGEOptions *options) {
 
   using S = DefaultSimd;
-  auto encode_chunk_cb = [&](const Vec pdata, const size_t bytes_in_vec) {
+  auto encode_chunk_cb = [&](const Vec pdata,
+                             const size_t bytes_in_vec) FORCE_INLINE_LAMBDA {
     alignas(S::kWidth) uint8_t predicted_data[S::kWidth];
     S::store(predicted_data, pdata);
-    for (size_t i = 0; i < bytes_in_vec; i++) {
-      symbol_counts[predicted_data[i]] += 1;
+    size_t k = 0;
+    for (; k + 4 <= bytes_in_vec; k += 4) {
+      striped_counts[0][predicted_data[k]] += 1;
+      striped_counts[1][predicted_data[k + 1]] += 1;
+      striped_counts[2][predicted_data[k + 2]] += 1;
+      striped_counts[3][predicted_data[k + 3]] += 1;
+    }
+    for (; k < bytes_in_vec; k++) {
+      striped_counts[0][predicted_data[k]] += 1;
     }
   };
 
@@ -2703,6 +2712,7 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
   }
 
   uint64_t symbol_counts[286] = {};
+  uint64_t striped_counts[4][256] = {};
 
   // Sample rows in the center of the image.
   size_t y0 = static_cast<size_t>(
@@ -2733,8 +2743,13 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
     }
 
     CollectSymbolCounts(bytes_per_line, current_row_buf, top_buf, left_buf,
-                        topleft_buf, aligned_pdata_ptr, symbol_counts, options);
+                        topleft_buf, aligned_pdata_ptr, symbol_counts,
+                        striped_counts, options);
     sampled_rows++;
+  }
+  for (size_t s = 0; s < 256; s++) {
+    symbol_counts[s] += striped_counts[0][s] + striped_counts[1][s] +
+                        striped_counts[2][s] + striped_counts[3][s];
   }
 
   memset(buf.data(), 0, buf.size());
