@@ -2796,14 +2796,28 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
     return 0;
   }
 
-  // Extra space for alignment purposes.
-  std::vector<unsigned char> buf(bytes_per_line_buf * 2 + kSimdWidth - 1 +
-                                 4 * bytes_per_channel);
-  unsigned char *aligned_buf_ptr = buf.data() + 4 * bytes_per_channel;
-  uintptr_t buf_misalign =
-      reinterpret_cast<uintptr_t>(aligned_buf_ptr) & (kSimdWidth - 1);
-  if (buf_misalign != 0) {
-    aligned_buf_ptr += kSimdWidth - buf_misalign;
+  const bool zero_copy =
+      !swap_16 &&
+      (options->channel_order == FPNGE_ORDER_RGB || num_channels <= 2) &&
+      bytes_per_line >= kSimdWidth + bpp;
+  alignas(kSimdWidth) static constexpr unsigned char kZeroRow[4096] = {};
+  std::vector<unsigned char> buf;
+  unsigned char *aligned_buf_ptr = nullptr;
+  const unsigned char *zero_top = kZeroRow;
+  if (zero_copy) {
+    if (bytes_per_line > sizeof(kZeroRow)) {
+      buf.resize(bytes_per_line);
+      zero_top = buf.data();
+    }
+  } else {
+    // Extra space for alignment purposes.
+    buf.resize(bytes_per_line_buf * 2 + kSimdWidth - 1 + 4 * bytes_per_channel);
+    aligned_buf_ptr = buf.data() + 4 * bytes_per_channel;
+    uintptr_t buf_misalign =
+        reinterpret_cast<uintptr_t>(aligned_buf_ptr) & (kSimdWidth - 1);
+    if (buf_misalign != 0) {
+      aligned_buf_ptr += kSimdWidth - buf_misalign;
+    }
   }
 
   alignas(kSimdWidth) unsigned char stack_pdata[4096];
@@ -2824,6 +2838,23 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
     }
   }
 
+  auto get_row = [&](size_t y, const unsigned char *&cur,
+                     const unsigned char *&top) FORCE_INLINE_LAMBDA {
+    const unsigned char *in =
+        static_cast<const unsigned char *>(data) + row_stride * y;
+    if (zero_copy) {
+      cur = in;
+      top = (y == 0) ? zero_top : (in - row_stride);
+    } else {
+      unsigned char *cur_copy =
+          aligned_buf_ptr + (y % 2 ? bytes_per_line_buf : 0);
+      top = aligned_buf_ptr + ((y + 1) % 2 ? bytes_per_line_buf : 0);
+      CopyRow(cur_copy, in, num_channels, bytes_per_channel,
+              (FPNGEColorChannelOrder)options->channel_order, swap_16, width);
+      cur = cur_copy;
+    }
+  };
+
   uint64_t symbol_counts[286] = {};
   uint64_t striped_counts[4][256] = {};
 
@@ -2838,18 +2869,15 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
 
   size_t sampled_rows = 0;
   for (size_t y = y0; y < y1; y++) {
-    const unsigned char *current_row_in =
-        static_cast<const unsigned char *>(data) + row_stride * y;
-    unsigned char *current_row_buf =
-        aligned_buf_ptr + (y % 2 ? bytes_per_line_buf : 0);
-    const unsigned char *top_buf =
-        aligned_buf_ptr + ((y + 1) % 2 ? bytes_per_line_buf : 0);
-
-    CopyRow(current_row_buf, current_row_in, num_channels, bytes_per_channel,
-            (FPNGEColorChannelOrder)options->channel_order, swap_16, width);
     if (y == y0 && y != 0) {
+      if (!zero_copy) {
+        const unsigned char *current_row_buf, *top_buf;
+        get_row(y, current_row_buf, top_buf);
+      }
       continue;
     }
+    const unsigned char *current_row_buf, *top_buf;
+    get_row(y, current_row_buf, top_buf);
 
     CollectSymbolCounts(bytes_per_line, current_row_buf, top_buf, bpp,
                         aligned_pdata_ptr, symbol_counts, striped_counts,
@@ -2861,7 +2889,9 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
                         striped_counts[2][s] + striped_counts[3][s];
   }
 
-  memset(buf.data(), 0, buf.size());
+  if (!zero_copy) {
+    memset(buf.data(), 0, buf.size());
+  }
 
   HuffmanTable huffman_table(symbol_counts);
 
@@ -2878,15 +2908,8 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
   WriteHuffmanCode(huffman_table, &writer);
 
   for (size_t y = 0; y < height; y++) {
-    const unsigned char *current_row_in =
-        static_cast<const unsigned char *>(data) + row_stride * y;
-    unsigned char *current_row_buf =
-        aligned_buf_ptr + (y % 2 ? bytes_per_line_buf : 0);
-    const unsigned char *top_buf =
-        aligned_buf_ptr + ((y + 1) % 2 ? bytes_per_line_buf : 0);
-
-    CopyRow(current_row_buf, current_row_in, num_channels, bytes_per_channel,
-            (FPNGEColorChannelOrder)options->channel_order, swap_16, width);
+    const unsigned char *current_row_buf, *top_buf;
+    get_row(y, current_row_buf, top_buf);
 
     EncodeOneRow(bytes_per_line, current_row_buf, top_buf, bpp,
                  aligned_pdata_ptr, huffman_table, s1, s2, &writer, options);
