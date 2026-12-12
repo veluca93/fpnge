@@ -61,9 +61,9 @@ struct FPNGEOptions {
 
 #define FPNGE_COMPRESS_LEVEL_DEFAULT 4
 #define FPNGE_COMPRESS_LEVEL_BEST 5
-inline void FPNGEFillOptions(struct FPNGEOptions *options, int level,
-                             int cicp_colorspace) {
-  options->cicp_colorspace = cicp_colorspace;
+static inline void FPNGEFillOptions(struct FPNGEOptions *options, int level,
+                                    int cicp_colorspace) {
+  options->cicp_colorspace = (char)cicp_colorspace;
   options->huffman_sample = 1;
   options->num_additional_chunks = 0;
   options->additional_chunks = NULL;
@@ -104,10 +104,10 @@ size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
 // Computes an upper bound on the output buffer size for FPNGEEncode, including
 // any additional_chunks when options != NULL. Returns 0 on invalid parameters
 // or size_t overflow.
-inline size_t FPNGEOutputAllocSize(size_t bytes_per_channel,
-                                   size_t num_channels, size_t width,
-                                   size_t height,
-                                   const struct FPNGEOptions *options) {
+static inline size_t FPNGEOutputAllocSize(size_t bytes_per_channel,
+                                          size_t num_channels, size_t width,
+                                          size_t height,
+                                          const struct FPNGEOptions *options) {
   if ((bytes_per_channel != 1 && bytes_per_channel != 2) ||
       num_channels == 0 || num_channels > 4 || width == 0 ||
       width > (size_t)0x7FFFFFFFu || height == 0 ||
