@@ -30,8 +30,10 @@
 #define FORCE_INLINE_LAMBDA
 #define FORCE_INLINE __forceinline
 #define NOINLINE __declspec(noinline)
+#if defined(_M_X64) || defined(_M_AMD64) || defined(_M_IX86)
 #define __SSE4_1__ 1
 #define __PCLMUL__ 1
+#endif
 #else
 #define FORCE_INLINE_LAMBDA __attribute__((always_inline))
 #define FORCE_INLINE __attribute__((always_inline)) inline
@@ -323,9 +325,6 @@ template <size_t W> struct Simd;
   template <int N> static FORCE_INLINE Vec srli_epi32(Vec a) {                 \
     return PFX##_srli_epi32(a, N);                                             \
   }                                                                            \
-  template <int N> static FORCE_INLINE Vec srli_epi64(Vec a) {                 \
-    return PFX##_srli_epi64(a, N);                                             \
-  }                                                                            \
   static FORCE_INLINE Vec shuffle_epi8(Vec a, Vec b) {                         \
     return PFX##_shuffle_epi8(a, b);                                           \
   }                                                                            \
@@ -372,9 +371,6 @@ template <size_t W> struct Simd;
   /* Clang 21 avx512vlbwintrin.h no-evex512 inline errors in _mm_mask_*_epi8.*/ \
   static FORCE_INLINE Vec maskz_shuffle_epi8(Mask k, Vec a, Vec b) {           \
     return mask_mov_epi8(setzero(), k, shuffle_epi8(a, b));                    \
-  }                                                                            \
-  static FORCE_INLINE Vec mask_shuffle_epi8(Vec src, Mask k, Vec a, Vec b) {   \
-    return mask_mov_epi8(src, k, shuffle_epi8(a, b));                          \
   }                                                                            \
   static FORCE_INLINE Mask movepi8_mask(Vec a) {                               \
     return PFX##_movepi8_mask(a);                                              \
@@ -544,9 +540,6 @@ struct HuffmanTable {
 
   uint32_t lz77_length_nbits[259] = {};
   uint32_t lz77_length_bits[259] = {};
-  uint32_t lz77_length_sym[259] = {};
-
-  uint32_t dist_nbits, dist_bits;
 
   template <typename T>
   static void RunCodeLengthsDP(const uint64_t *freqs, size_t n,
@@ -769,11 +762,8 @@ struct HuffmanTable {
     for (size_t i = 0; i < 29; i++) {
       for (size_t j = 0; j < (1U << kLZ77NBits[i]); j++) {
         lz77_length_nbits[kLZ77Base[i] + j] = nbits[257 + i] + kLZ77NBits[i];
-        lz77_length_sym[kLZ77Base[i] + j] = 257 + i;
       }
     }
-
-    dist_nbits = 1;
 
     approx_nbits[0] =
         (nbits[0] <= 2)
@@ -823,8 +813,6 @@ struct HuffmanTable {
             bits[257 + i] | (j << nbits[257 + i]);
       }
     }
-
-    dist_bits = 0;
   }
 
   HuffmanTable(const uint64_t *collected_data) {
@@ -918,7 +906,7 @@ class Crc32 {
   __m128i x0, x1, x2, x3;
 
   static inline __m128i double_xor(__m128i a, __m128i b, __m128i c) {
-#if FPNGE_AVX512 || defined(__AVX512VL__)
+#if FPNGE_AVX512
     return _mm_ternarylogic_epi32(a, b, c, 0x96);
 #else
     return _mm_xor_si128(_mm_xor_si128(a, b), c);
@@ -1151,7 +1139,7 @@ class Crc32 {
 public:
   Crc32() : state(0xffffffff) {}
   size_t update(const unsigned char *__restrict data, size_t len) {
-    auto amount = len & ~7;
+    auto amount = len & ~size_t{7};
     for (size_t i = 0; i < amount; i += 8) {
       state = crc_process_iter(state, data + i);
     }
@@ -1860,7 +1848,7 @@ static uint8_t SelectPredictor(size_t bytes_per_line,
   auto flush_rle = [&](size_t run, size_t &cost_rle) FORCE_INLINE_LAMBDA {
     cost_rle += table.first16_nbits[0];
     ForAllRLESymbols(run, [&](size_t len, size_t count) {
-      cost_rle += (table.dist_nbits + table.lz77_length_nbits[len]) * count;
+      cost_rle += (1 + table.lz77_length_nbits[len]) * count;
     });
   };
 
@@ -2208,9 +2196,8 @@ static FORCE_INLINE void EncodeRLELocal(size_t run, const HuffmanTable &table,
                                         BitWriter &lw) {
   lw.Write(table.first16_nbits[0], table.first16_bits[0]);
   ForAllRLESymbols(run, [&](size_t len, size_t count) {
-    uint32_t bits = (table.dist_bits << table.lz77_length_nbits[len]) |
-                    table.lz77_length_bits[len];
-    auto nbits = table.lz77_length_nbits[len] + table.dist_nbits;
+    uint32_t bits = table.lz77_length_bits[len];
+    auto nbits = table.lz77_length_nbits[len] + 1;
     while (count--) {
       lw.Write(nbits, bits);
     }
@@ -2551,14 +2538,15 @@ static void WriteHeader(size_t width, size_t height, size_t bytes_per_channel,
   }
   for (int i = 0; i < num_additional_chunks; i++) {
     AppendBE32(static_cast<uint32_t>(additional_chunks[i].data_size), writer);
-    unsigned char *crc_start = writer->out;
+    unsigned char *chunk_crc_start = writer->out;
     uint32_t name = 0;
     memcpy(&name, additional_chunks[i].name, 4);
     writer->Write(32, name);
     writer->WriteBytes(additional_chunks[i].data,
                        static_cast<size_t>(additional_chunks[i].data_size));
-    uint32_t crc = Crc32().update_final(crc_start, writer->out - crc_start);
-    AppendBE32(crc, writer);
+    uint32_t chunk_crc =
+        Crc32().update_final(chunk_crc_start, writer->out - chunk_crc_start);
+    AppendBE32(chunk_crc, writer);
   }
 }
 
@@ -2748,18 +2736,18 @@ static void UpdateAdler32Span(uint32_t &s1, uint32_t &s2,
 static bool ShouldUseStoredBlock(size_t height, size_t sampled_rows,
                                  size_t bytes_per_line,
                                  const uint64_t *symbol_counts,
-                                 const HuffmanTable &huffman_table) {
+                                 const HuffmanTable &huffman_table,
+                                 uint8_t filter_sym) {
   if (height == 0 || sampled_rows == 0) {
     return false;
   }
-  uint64_t est_bits = uint64_t(sampled_rows) * huffman_table.nbits[4];
+  uint64_t est_bits = uint64_t(sampled_rows) * huffman_table.nbits[filter_sym];
   for (size_t s = 0; s < 256; s++) {
     est_bits += symbol_counts[s] * huffman_table.nbits[s];
   }
   for (size_t i = 0; i < 29; i++) {
     est_bits += symbol_counts[257 + i] *
-                (huffman_table.nbits[257 + i] + kLZ77NBits[i] +
-                 huffman_table.dist_nbits);
+                (huffman_table.nbits[257 + i] + kLZ77NBits[i] + 1);
   }
   uint64_t total_raw_bytes = uint64_t(height) * (bytes_per_line + 1);
   uint64_t stored_bits =
@@ -2831,7 +2819,8 @@ EncodeStoredRows(const void *data, size_t width, size_t row_stride,
   auto emit = [&](const unsigned char *p, size_t n) {
     while (n > 0) {
       if (blk_rem == 0) {
-        size_t chunk = std::min<size_t>(65535, stream_rem);
+        size_t chunk =
+            static_cast<size_t>(std::min<uint64_t>(65535, stream_rem));
         uint16_t len = uint16_t(chunk);
         uint16_t nlen = uint16_t(~len);
         const unsigned char hdr[5] = {uint8_t(chunk == stream_rem),
@@ -2905,13 +2894,11 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
   options = &effective_options;
 
   // options sanity check
-  if (options->predictor < 0 ||
-      options->predictor > FPNGE_PREDICTOR_STORED ||
+  if (static_cast<unsigned char>(options->predictor) > FPNGE_PREDICTOR_STORED ||
       static_cast<unsigned char>(options->huffman_sample) > 127 ||
       (options->channel_order != FPNGE_ORDER_RGB &&
        options->channel_order != FPNGE_ORDER_BGR) ||
-      options->byte_order < FPNGE_ENDIAN_BIG ||
-      options->byte_order > FPNGE_ENDIAN_NATIVE ||
+      static_cast<unsigned char>(options->byte_order) > FPNGE_ENDIAN_NATIVE ||
       (options->cicp_colorspace != FPNGE_CICP_NONE &&
        options->cicp_colorspace != FPNGE_CICP_PQ)) {
     return 0;
@@ -2973,16 +2960,14 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
     return finish_png();
   }
 
-  // allows for padding, and for extra initial space for the "left" pixel for
-  // predictors.
-  size_t line_slack = 4 * bytes_per_channel + kSimdWidth - 1;
+  // Round row buffer size up to a multiple of kSimdWidth.
+  size_t line_slack = kSimdWidth - 1;
   if (bytes_per_line > max_sz - line_slack) {
     return 0;
   }
   size_t bytes_per_line_buf =
       (bytes_per_line + line_slack) / kSimdWidth * kSimdWidth;
-  if (bytes_per_line_buf >
-      (max_sz - (kSimdWidth - 1 + 4 * bytes_per_channel)) / 2) {
+  if (bytes_per_line_buf > (max_sz - (kSimdWidth - 1)) / 2) {
     return 0;
   }
 
@@ -3001,8 +2986,8 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
     }
   } else {
     // Extra space for alignment purposes.
-    buf.resize(bytes_per_line_buf * 2 + kSimdWidth - 1 + 4 * bytes_per_channel);
-    aligned_buf_ptr = buf.data() + 4 * bytes_per_channel;
+    buf.resize(bytes_per_line_buf * 2 + kSimdWidth - 1);
+    aligned_buf_ptr = buf.data();
     uintptr_t buf_misalign =
         reinterpret_cast<uintptr_t>(aligned_buf_ptr) & (kSimdWidth - 1);
     if (buf_misalign != 0) {
@@ -3085,8 +3070,12 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
 
   HuffmanTable huffman_table(symbol_counts);
 
+  const uint8_t filter_sym =
+      static_cast<unsigned char>(options->predictor) <= 4
+          ? static_cast<uint8_t>(options->predictor)
+          : 4;
   if (ShouldUseStoredBlock(height, sampled_rows, bytes_per_line, symbol_counts,
-                           huffman_table)) {
+                           huffman_table, filter_sym)) {
     EncodeStoredRows(data, width, row_stride, height, num_channels,
                      bytes_per_channel, bytes_per_line, options, swap_16, s1,
                      s2, idat);
