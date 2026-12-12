@@ -537,9 +537,9 @@ struct HuffmanTable {
   alignas(64) uint8_t short_saved_lut[64] = {};
 #endif
 
-  static constexpr uint8_t kMidNBits = 12;
-
   alignas(16) uint8_t mid_lowbits[16];
+  alignas(16) uint8_t mid_nibble_lo[16];
+  alignas(16) uint8_t mid_nibble_hi[16];
   uint8_t mid_nbits;
 
   uint32_t lz77_length_nbits[259] = {};
@@ -553,7 +553,8 @@ struct HuffmanTable {
                                const uint8_t *min_limit,
                                const uint8_t *max_limit, size_t precision,
                                size_t max_off, uint64_t freqsum, uint8_t *nbits,
-                               T *dynp) {
+                               T *dynp, uint64_t mid_and_tail_freq = 0,
+                               uint8_t *mid_nbits_out = nullptr) {
     const size_t stride = max_off + 1;
     const T infty = static_cast<T>(freqsum * precision);
     std::fill(dynp, dynp + stride * (n + 1), infty);
@@ -576,6 +577,24 @@ struct HuffmanTable {
 
     size_t sym = n;
     size_t off = max_off;
+    if (mid_nbits_out != nullptr) {
+      uint8_t best_mid = 12;
+      uint64_t best_cost = ~uint64_t{0};
+      for (uint8_t m = 9; m <= 12; m++) {
+        // Reserve 2^(12 - m) of 256 Kraft slots for the tail so the canonical
+        // mid-code start is always 16-aligned (avoiding any mid_offset).
+        size_t tail_slots = size_t(1) << (12 - m);
+        size_t cand_off = 256 - tail_slots - (size_t(224) >> (m - 8));
+        uint64_t cost = static_cast<uint64_t>(dynp[n * stride + cand_off]) +
+                        mid_and_tail_freq * m;
+        if (cost < best_cost) {
+          best_cost = cost;
+          best_mid = m;
+          off = cand_off;
+        }
+      }
+      *mid_nbits_out = best_mid;
+    }
     while (sym-- > 0) {
       assert(off > 0);
       const T *prev_row = dynp + sym * stride;
@@ -597,7 +616,9 @@ struct HuffmanTable {
   // max_limit[i], so to minimize sum(nbits[i] * freqs[i]).
   static void ComputeCodeLengths(const uint64_t *freqs, size_t n,
                                  uint8_t *min_limit, uint8_t *max_limit,
-                                 uint8_t *nbits, size_t target_slots = 0) {
+                                 uint8_t *nbits, size_t target_slots = 0,
+                                 uint64_t mid_and_tail_freq = 0,
+                                 uint8_t *mid_nbits_out = nullptr) {
     size_t precision = 0;
     uint64_t freqsum = 0;
     for (size_t i = 0; i < n; i++) {
@@ -616,11 +637,13 @@ struct HuffmanTable {
         freqsum < (uint64_t(1) << 31) / precision) {
       uint32_t stack_dp[kMaxStackElems];
       RunCodeLengthsDP(freqs, n, min_limit, max_limit, precision, max_off,
-                       freqsum, nbits, stack_dp);
+                       freqsum, nbits, stack_dp, mid_and_tail_freq,
+                       mid_nbits_out);
     } else {
       std::vector<uint64_t> heap_dp(total_elems);
       RunCodeLengthsDP(freqs, n, min_limit, max_limit, precision, max_off,
-                       freqsum, nbits, heap_dp.data());
+                       freqsum, nbits, heap_dp.data(), mid_and_tail_freq,
+                       mid_nbits_out);
     }
   }
 
@@ -648,9 +671,9 @@ struct HuffmanTable {
       data[i] = collected_data[i] + kBaselineData[i];
     }
 
-    // The 15 fake symbols (14 mid groups + 1 tail group) are fixed at length 8,
-    // consuming 15 of the 256 Kraft slots. Solve DP only on the 33 free symbols
-    // over the remaining 241 slots.
+    // Solve DP once over up to 241 Kraft slots for the 33 free symbols,
+    // then select m in {9..12} minimizing cost over remaining free/mid/tail
+    // slots.
     uint64_t free_data[33];
     uint8_t free_min[33] = {};
     uint8_t free_max[33];
@@ -665,10 +688,23 @@ struct HuffmanTable {
     }
     free_data[32] = data[285];
 
+    uint64_t mid_and_tail_freq = 0;
+    for (size_t i = 16; i < 240; i++) {
+      mid_and_tail_freq += data[i];
+    }
+    for (size_t i = 256; i < 285; i++) {
+      mid_and_tail_freq += data[i];
+    }
+
     uint8_t free_nbits[33] = {};
-    ComputeCodeLengths(free_data, 33, free_min, free_max, free_nbits, 256 - 15);
+    uint8_t chosen_mid_nbits = 12;
+    ComputeCodeLengths(free_data, 33, free_min, free_max, free_nbits, 256 - 15,
+                       mid_and_tail_freq, &chosen_mid_nbits);
 
     // Compute "extra" code lengths for symbols >= 256, except 285.
+    // Allocating 2^(12 - chosen_mid_nbits) out of 256 Kraft slots
+    // (tail_base = chosen_mid_nbits - 4) keeps the canonical start code for
+    // mid symbols 16-aligned (mid_offset == 0).
     uint8_t tail_nbits[29] = {};
     uint8_t tail_min_limit[29] = {};
     uint8_t tail_max_limit[29] = {};
@@ -683,13 +719,14 @@ struct HuffmanTable {
       nbits[i] = free_nbits[i];
     }
     for (size_t i = 16; i < 240; i++) {
-      nbits[i] = kMidNBits;
+      nbits[i] = chosen_mid_nbits;
     }
     for (size_t i = 0; i < 16; i++) {
       nbits[240 + i] = free_nbits[16 + i];
     }
+    uint8_t tail_base = chosen_mid_nbits - 4;
     for (size_t i = 0; i < 29; i++) {
-      nbits[256 + i] = 8 + tail_nbits[i];
+      nbits[256 + i] = tail_base + tail_nbits[i];
     }
     nbits[285] = free_nbits[32];
   }
@@ -711,22 +748,22 @@ struct HuffmanTable {
   }
 
   void FillNBits() {
+    mid_nbits = nbits[16];
+    assert(mid_nbits >= 9 && mid_nbits <= 12);
+    for (size_t i = 16; i < 240; i++) {
+      assert(nbits[i] == mid_nbits);
+    }
     for (size_t i = 0; i < 16; i++) {
       first16_nbits[i] = nbits[i];
       last16_nbits_rev[i] = nbits[255 - i];
-      first16_saved_nbits[i] = kMidNBits - nbits[i];
-      last16_saved_nbits_rev[i] = kMidNBits - nbits[255 - i];
+      first16_saved_nbits[i] = mid_nbits - nbits[i];
+      last16_saved_nbits_rev[i] = mid_nbits - nbits[255 - i];
 #if FPNGE_AVX512VBMI
       short_nbits_lut[i] = nbits[240 + i];
       short_nbits_lut[16 + i] = nbits[i];
-      short_saved_lut[i] = kMidNBits - nbits[240 + i];
+      short_saved_lut[i] = mid_nbits - nbits[240 + i];
       short_saved_lut[16 + i] = first16_saved_nbits[i];
 #endif
-    }
-    mid_nbits = nbits[16];
-    assert(mid_nbits == kMidNBits);
-    for (size_t i = 16; i < 240; i++) {
-      assert(nbits[i] == kMidNBits);
     }
     // Construct lz77 lookup tables.
     for (size_t i = 0; i < 29; i++) {
@@ -757,14 +794,25 @@ struct HuffmanTable {
       short_bits_lut[16 + i] = bits[i];
 #endif
     }
-    mid_lowbits[0] = mid_lowbits[15] = 0;
-    for (size_t i = 16; i < 240; i += 16) {
-      mid_lowbits[i / 16] = bits[i] & ((1U << (mid_nbits - 4)) - 1);
-    }
+    assert((BitReverse(mid_nbits, bits[16]) & 15) == 0);
+    memset(mid_lowbits, 0, sizeof(mid_lowbits));
+    const uint16_t low_mask = (1U << (mid_nbits - 4)) - 1;
     for (size_t i = 16; i < 240; i++) {
-      assert((uint32_t(mid_lowbits[i / 16]) |
-              (kBitReverseNibbleLookup[i % 16] << (mid_nbits - 4))) == bits[i]);
+      mid_lowbits[i >> 4] = static_cast<uint8_t>(bits[i] & low_mask);
     }
+    for (size_t j = 0; j < 16; j++) {
+      uint16_t rev =
+          static_cast<uint16_t>(kBitReverseNibbleLookup[j]) << (mid_nbits - 4);
+      mid_nibble_lo[j] = static_cast<uint8_t>(rev & 0xFF);
+      mid_nibble_hi[j] = static_cast<uint8_t>(rev >> 8);
+    }
+#ifndef NDEBUG
+    for (size_t i = 16; i < 240; i++) {
+      uint8_t lo = mid_lowbits[i >> 4] | mid_nibble_lo[i & 15];
+      uint8_t hi = mid_nibble_hi[i & 15];
+      assert((uint16_t(lo) | (uint16_t(hi) << 8)) == bits[i]);
+    }
+#endif
     end_bits = bits[256];
     // Construct lz77 lookup tables.
     for (size_t i = 0; i < 29; i++) {
@@ -1960,10 +2008,10 @@ static uint8_t SelectPredictor(size_t bytes_per_line,
 
   uint8_t predictor = 1;
   size_t best_cost =
-      st[0].rle + st[0].nrle * HuffmanTable::kMidNBits - hadd<true>(st[0].saved);
+      st[0].rle + st[0].nrle * table.mid_nbits - hadd<true>(st[0].saved);
   for (uint8_t k = 1; k < 4; ++k) {
-    size_t c = st[k].rle + st[k].nrle * HuffmanTable::kMidNBits -
-               hadd<true>(st[k].saved);
+    size_t c =
+        st[k].rle + st[k].nrle * table.mid_nbits - hadd<true>(st[k].saved);
     if (c < best_cost) {
       best_cost = c;
       predictor = k + 1;
@@ -1977,7 +2025,7 @@ template <size_t W = kSimdWidth> struct EncodeLuts {
   using V = typename S::Vec;
   V first16_nbits, last16_nbits_rev;
   V first16_bits, last16_bits_rev;
-  V mid_lowbits, bitrev;
+  V mid_lowbits, mid_nibble_lo, mid_nibble_hi, mid_nbits;
 
   explicit FORCE_INLINE EncodeLuts(const HuffmanTable &table)
       : first16_nbits(
@@ -1990,8 +2038,11 @@ template <size_t W = kSimdWidth> struct EncodeLuts {
             _mm_load_si128((const __m128i *)table.last16_bits_rev))),
         mid_lowbits(
             S::bcast128(_mm_load_si128((const __m128i *)table.mid_lowbits))),
-        bitrev(S::bcast128(
-            _mm_load_si128((const __m128i *)kBitReverseNibbleLookup))) {}
+        mid_nibble_lo(
+            S::bcast128(_mm_load_si128((const __m128i *)table.mid_nibble_lo))),
+        mid_nibble_hi(
+            S::bcast128(_mm_load_si128((const __m128i *)table.mid_nibble_hi))),
+        mid_nbits(S::set1_epi8(table.mid_nbits)) {}
 
   template <bool is_partial>
   FORCE_INLINE bool Lookup(V bytes, size_t bytes_in_vec, V &nbits, V &bits_lo,
@@ -2023,11 +2074,11 @@ template <size_t W = kSimdWidth> struct EncodeLuts {
       auto idx_mid_lo =
           S::bit_and(S::template srli_epi16<4>(bytes), S::set1_epi8(0x0F));
       auto idx_mid_hi = S::bit_and(bytes, S::set1_epi8(0x0F));
-      bits_lo =
-          S::mask_shuffle_epi8(bits_lo, is_mid_mask, mid_lowbits, idx_mid_lo);
-      bits_hi = S::maskz_shuffle_epi8(is_mid_mask, bitrev, idx_mid_hi);
-      nbits = S::mask_mov_epi8(nbits, is_mid_mask,
-                               S::set1_epi8(HuffmanTable::kMidNBits));
+      auto mid_lo = S::bit_or(S::shuffle_epi8(mid_lowbits, idx_mid_lo),
+                              S::shuffle_epi8(mid_nibble_lo, idx_mid_hi));
+      bits_lo = S::mask_mov_epi8(bits_lo, is_mid_mask, mid_lo);
+      bits_hi = S::maskz_shuffle_epi8(is_mid_mask, mid_nibble_hi, idx_mid_hi);
+      nbits = S::mask_mov_epi8(nbits, is_mid_mask, mid_nbits);
       return true;
     }
     return false;
@@ -2057,10 +2108,11 @@ template <size_t W = kSimdWidth> struct EncodeLuts {
       auto idx_mid_hi =
           S::bit_or(S::bit_and(bytes, S::set1_epi8(0x0F)), not_mid_bit7);
 
-      bits_lo = S::bit_or(bits_lo, S::shuffle_epi8(mid_lowbits, idx_mid_lo));
-      bits_hi = S::shuffle_epi8(bitrev, idx_mid_hi);
-      nbits =
-          S::blendv_epi8(nbits, S::set1_epi8(HuffmanTable::kMidNBits), is_mid);
+      bits_lo =
+          S::bit_or(bits_lo, S::bit_or(S::shuffle_epi8(mid_lowbits, idx_mid_lo),
+                                       S::shuffle_epi8(mid_nibble_lo, idx_mid_hi)));
+      bits_hi = S::shuffle_epi8(mid_nibble_hi, idx_mid_hi);
+      nbits = S::blendv_epi8(nbits, mid_nbits, is_mid);
       return true;
     }
     return false;
@@ -2073,15 +2125,18 @@ template <> struct EncodeLuts<64> {
   using S = Simd<64>;
   using V = __m512i;
   V short_nbits, short_bits;
-  V mid_lowbits, bitrev;
+  V mid_lowbits, mid_nibble_lo, mid_nibble_hi, mid_nbits;
 
   explicit FORCE_INLINE EncodeLuts(const HuffmanTable &table)
       : short_nbits(S::load(table.short_nbits_lut)),
         short_bits(S::load(table.short_bits_lut)),
         mid_lowbits(
             S::bcast128(_mm_load_si128((const __m128i *)table.mid_lowbits))),
-        bitrev(S::bcast128(
-            _mm_load_si128((const __m128i *)kBitReverseNibbleLookup))) {}
+        mid_nibble_lo(
+            S::bcast128(_mm_load_si128((const __m128i *)table.mid_nibble_lo))),
+        mid_nibble_hi(
+            S::bcast128(_mm_load_si128((const __m128i *)table.mid_nibble_hi))),
+        mid_nbits(S::set1_epi8(table.mid_nbits)) {}
 
   template <bool is_partial>
   FORCE_INLINE bool Lookup(V bytes, size_t bytes_in_vec, V &nbits, V &bits_lo,
@@ -2099,19 +2154,18 @@ template <> struct EncodeLuts<64> {
     if (is_mid_mask != 0) {
       if (is_partial) {
         nbits = _mm512_maskz_permutexvar_epi8(is_short, shifted, short_nbits);
-        nbits = S::mask_mov_epi8(nbits, is_mid_mask,
-                                 S::set1_epi8(HuffmanTable::kMidNBits));
+        nbits = S::mask_mov_epi8(nbits, is_mid_mask, mid_nbits);
       } else {
-        nbits = _mm512_mask_permutexvar_epi8(
-            S::set1_epi8(HuffmanTable::kMidNBits), is_short, shifted,
-            short_nbits);
+        nbits =
+            _mm512_mask_permutexvar_epi8(mid_nbits, is_short, shifted, short_nbits);
       }
       auto idx_mid_lo =
           S::bit_and(S::srli_epi16<4>(bytes), S::set1_epi8(0x0F));
       auto idx_mid_hi = S::bit_and(bytes, S::set1_epi8(0x0F));
-      bits_lo =
-          S::mask_shuffle_epi8(bits_lo, is_mid_mask, mid_lowbits, idx_mid_lo);
-      bits_hi = S::maskz_shuffle_epi8(is_mid_mask, bitrev, idx_mid_hi);
+      auto mid_lo = S::bit_or(S::shuffle_epi8(mid_lowbits, idx_mid_lo),
+                              S::shuffle_epi8(mid_nibble_lo, idx_mid_hi));
+      bits_lo = S::mask_mov_epi8(bits_lo, is_mid_mask, mid_lo);
+      bits_hi = S::maskz_shuffle_epi8(is_mid_mask, mid_nibble_hi, idx_mid_hi);
       return true;
     }
     nbits = is_partial
