@@ -709,13 +709,10 @@ struct HuffmanTable {
 
   alignas(16) uint8_t last16_nbits_rev[16];
   alignas(16) uint8_t last16_bits_rev[16];
-  alignas(16) uint8_t first16_saved_nbits[16];
-  alignas(16) uint8_t last16_saved_nbits_rev[16];
 
 #if FPNGE_AVX512VBMI
   alignas(64) uint8_t short_nbits_lut[64] = {};
   alignas(64) uint8_t short_bits_lut[64] = {};
-  alignas(64) uint8_t short_saved_lut[64] = {};
 #endif
 
   alignas(16) uint8_t mid_lowbits[16];
@@ -901,13 +898,9 @@ struct HuffmanTable {
     for (size_t i = 0; i < 16; i++) {
       first16_nbits[i] = nbits[i];
       last16_nbits_rev[i] = nbits[255 - i];
-      first16_saved_nbits[i] = mid_nbits - nbits[i];
-      last16_saved_nbits_rev[i] = mid_nbits - nbits[255 - i];
 #if FPNGE_AVX512VBMI
       short_nbits_lut[i] = nbits[240 + i];
       short_nbits_lut[16 + i] = nbits[i];
-      short_saved_lut[i] = mid_nbits - nbits[240 + i];
-      short_saved_lut[16 + i] = first16_saved_nbits[i];
 #endif
     }
     // Construct lz77 lookup tables.
@@ -971,30 +964,6 @@ struct HuffmanTable {
     ComputeNBits(collected_data);
     FillNBits();
     FillBits();
-  }
-
-  // estimate for CollectSymbolCounts
-  // only fills nbits; skips computing actual codes
-  HuffmanTable() {
-    // the following is similar to ComputeNBits(0, 0, 0 ...), but much faster
-    constexpr uint8_t collapsed_nbits[] = {
-        2,  3,  4,  5,  5,  6,  6,  6,  7,  7,  7,  7,  8,  8,  8,  8,
-        8,  8,  8,  8,  8,  7,  7,  7,  7,  6,  6,  6,  5,  5,  4,  3,
-
-        13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13,
-        13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 12, 12, 12, 8};
-    for (size_t i = 0; i < 16; i++) {
-      nbits[i] = collapsed_nbits[i];
-      nbits[240 + i] = collapsed_nbits[16 + i];
-    }
-    for (size_t i = 16; i < 240; i++) {
-      nbits[i] = 12;
-    }
-    for (size_t i = 0; i < 30; i++) {
-      nbits[256 + i] = collapsed_nbits[32 + i];
-    }
-
-    FillNBits();
   }
 };
 
@@ -1680,59 +1649,6 @@ static FORCE_INLINE void ForAllRLESymbols(size_t length, CB &&cb) {
   }
 }
 
-struct CostLuts {
-  using S = DefaultSimd;
-#if FPNGE_AVX512VBMI
-  __m512i short_saved;
-  explicit FORCE_INLINE CostLuts(const HuffmanTable &table)
-      : short_saved(S::load(table.short_saved_lut)) {}
-  FORCE_INLINE Vec LookupSavedMask(Vec bytes, S::Mask active) const {
-    auto shifted = S::add_epi8(bytes, S::set1_epi8(16));
-    S::Mask is_short =
-        _mm512_cmplt_epu8_mask(shifted, S::set1_epi8(32)) & active;
-    return _mm512_maskz_permutexvar_epi8(is_short, shifted, short_saved);
-  }
-  FORCE_INLINE Vec LookupSavedFull(Vec bytes) const {
-    auto shifted = S::add_epi8(bytes, S::set1_epi8(16));
-    S::Mask is_short = _mm512_cmplt_epu8_mask(shifted, S::set1_epi8(32));
-    return _mm512_maskz_permutexvar_epi8(is_short, shifted, short_saved);
-  }
-#else
-  Vec first16_saved, last16_saved_rev;
-  explicit FORCE_INLINE CostLuts(const HuffmanTable &table)
-      : first16_saved(S::bcast128(
-            _mm_load_si128((const __m128i *)table.first16_saved_nbits))),
-        last16_saved_rev(S::bcast128(
-            _mm_load_si128((const __m128i *)table.last16_saved_nbits_rev))) {}
-  FORCE_INLINE Vec LookupSavedFull(Vec bytes) const {
-    auto idx_lo = S::adds_epu8(bytes, S::set1_epi8(0x70));
-    auto idx_hi =
-        S::adds_epu8(S::bit_xor(bytes, S::set1_epi8(-1)), S::set1_epi8(0x70));
-    return S::bit_or(S::shuffle_epi8(first16_saved, idx_lo),
-                     S::shuffle_epi8(last16_saved_rev, idx_hi));
-  }
-#if FPNGE_AVX512
-  FORCE_INLINE Vec LookupSavedMask(Vec bytes, S::Mask active) const {
-    auto idx_lo = S::adds_epu8(bytes, S::set1_epi8(0x70));
-    auto idx_hi =
-        S::adds_epu8(S::bit_xor(bytes, S::set1_epi8(-1)), S::set1_epi8(0x70));
-    return S::bit_or(S::maskz_shuffle_epi8(active, first16_saved, idx_lo),
-                     S::maskz_shuffle_epi8(active, last16_saved_rev, idx_hi));
-  }
-#else
-  FORCE_INLINE Vec LookupSavedPartial(Vec bytes, size_t len) const {
-    auto maskv = S::loadu(kMaskVec - len);
-    auto idx_lo = S::bit_or(S::adds_epu8(bytes, S::set1_epi8(0x70)), maskv);
-    auto idx_hi = S::bit_or(
-        S::adds_epu8(S::bit_xor(bytes, S::set1_epi8(-1)), S::set1_epi8(0x70)),
-        maskv);
-    return S::bit_or(S::shuffle_epi8(first16_saved, idx_lo),
-                     S::shuffle_epi8(last16_saved_rev, idx_hi));
-  }
-#endif
-#endif
-};
-
 template <size_t W = kSimdWidth>
 static FORCE_INLINE void
 PackBitsLong(typename Simd<W>::Vec nbits, typename Simd<W>::Vec bits_lo,
@@ -2034,206 +1950,6 @@ static uint8_t SelectPredictorApprox(
   size_t best_cost = hadd<true>(cost[0]);
   for (uint8_t k = 1; k < 4; ++k) {
     size_t c = hadd<true>(cost[k]);
-    if (c < best_cost) {
-      best_cost = c;
-      predictor = k + 1;
-    }
-  }
-  return predictor;
-}
-
-static uint8_t SelectPredictor(size_t bytes_per_line,
-                               const unsigned char *__restrict current_row_buf,
-                               const unsigned char *__restrict top_buf,
-                               size_t bpp, unsigned char *__restrict paeth_data,
-                               const HuffmanTable &table,
-                               const struct FPNGEOptions *options) {
-  using S = DefaultSimd;
-  if (options->predictor <= 4) {
-    return options->predictor;
-  }
-  const auto vzero = S::setzero();
-  if (options->predictor == FPNGE_PREDICTOR_APPROX) {
-    return SelectPredictorApprox(bytes_per_line, current_row_buf, top_buf, bpp,
-                                 paeth_data, table.approx_nbits);
-  }
-
-  // Fused single-pass 4-predictor exact evaluation with 16-byte aligned RLE
-  // and 16-vector uint8_t batching (max saved <= 11 -> 16 * 11 = 176 <= 255).
-  assert(options->predictor == FPNGE_PREDICTOR_BEST);
-  const CostLuts luts(table);
-  using LaneMask = typename S::LaneMask;
-  constexpr LaneMask kLaneLo = S::kLaneLo;
-  constexpr LaneMask kLaneHi = kLaneLo << 15;
-
-  struct PredState {
-    Vec saved;
-    size_t run;
-    size_t rle;
-    size_t nrle;
-  };
-  PredState st[4];
-  for (auto &ps : st) {
-    ps = {vzero, 0, 0, 0};
-  }
-
-  auto flush_rle = [&](size_t run, size_t &cost_rle) FORCE_INLINE_LAMBDA {
-    cost_rle += table.first16_nbits[0];
-    ForAllRLESymbols(run, [&](size_t len, size_t count) {
-      cost_rle += (1 + table.lz77_length_nbits[len]) * count;
-    });
-  };
-
-  auto eval_full_vec = [&](Vec bytes, Vec &acc,
-                           PredState &ps) FORCE_INLINE_LAMBDA {
-    LaneMask nz = S::nonzero_mask(bytes);
-    if (nz == 0) {
-      ps.run += S::kWidth;
-      return;
-    } else if ((((nz - kLaneLo) & ~nz) & kLaneHi) != 0) {
-#if FPNGE_AVX512
-      typename S::Mask active = 0;
-      for (size_t lane = 0; lane < 4; ++lane) {
-        if (uint16_t(nz >> (lane * 16)) == 0) {
-          ps.run += 16;
-        } else {
-          if (ps.run != 0) {
-            flush_rle(ps.run, ps.rle);
-            ps.run = 0;
-          }
-          active |= (typename S::Mask(0xFFFFu) << (lane * 16));
-          ps.nrle += 16;
-        }
-      }
-      acc = S::add_epi8(acc, luts.LookupSavedMask(bytes, active));
-#elif FPNGE_AVX2
-      if ((nz & 0xFFFFu) == 0) {
-        flush_rle(ps.run + 16, ps.rle);
-        ps.run = 0;
-        acc = S::add_epi8(
-            acc, luts.LookupSavedPartial(
-                     S::zext128(_mm256_extracti128_si256(bytes, 1)), 16));
-        ps.nrle += 16;
-      } else {
-        if (ps.run != 0) {
-          flush_rle(ps.run, ps.rle);
-        }
-        acc = S::add_epi8(acc, luts.LookupSavedPartial(bytes, 16));
-        ps.nrle += 16;
-        ps.run = 16;
-      }
-#endif
-      return;
-    }
-    if (ps.run != 0) {
-      flush_rle(ps.run, ps.rle);
-      ps.run = 0;
-    }
-    acc = S::add_epi8(acc, luts.LookupSavedFull(bytes));
-    ps.nrle += S::kWidth;
-  };
-
-  auto eval_tail_vec = [&](Vec bytes, size_t bytes_rem,
-                           PredState &ps) FORCE_INLINE_LAMBDA {
-    LaneMask nz = S::nonzero_mask(bytes);
-#if FPNGE_AVX512
-    typename S::Mask active = 0;
-    for (size_t off = 0; off < bytes_rem; off += 16) {
-      size_t len = std::min<size_t>(16, bytes_rem - off);
-      uint32_t mask = (1u << len) - 1;
-      if ((static_cast<uint32_t>(nz >> off) & mask) == 0 && ps.run + len >= 16) {
-        ps.run += len;
-      } else {
-        if (ps.run != 0) {
-          flush_rle(ps.run, ps.rle);
-          ps.run = 0;
-        }
-        active |= (typename S::Mask(mask) << off);
-        ps.nrle += len;
-      }
-    }
-    if (active) {
-      ps.saved = S::add_epi32(
-          ps.saved, S::sad_epu8(luts.LookupSavedMask(bytes, active), vzero));
-    }
-#else
-    Vec acc = vzero;
-    for (size_t off = 0; off < bytes_rem; off += 16) {
-      size_t len = std::min<size_t>(16, bytes_rem - off);
-      uint32_t mask = (1u << len) - 1;
-      if ((static_cast<uint32_t>(nz >> off) & mask) == 0 && ps.run + len >= 16) {
-        ps.run += len;
-      } else {
-        if (ps.run != 0) {
-          flush_rle(ps.run, ps.rle);
-          ps.run = 0;
-        }
-        acc = S::add_epi8(
-            acc, luts.LookupSavedPartial(
-                     S::zext128(S::extract128(bytes, off / 16)), len));
-        ps.nrle += len;
-      }
-    }
-    ps.saved = S::add_epi32(ps.saved, S::sad_epu8(acc, vzero));
-#endif
-  };
-
-  Vec p[4];
-  size_t i = 0;
-  if (S::kWidth <= bytes_per_line) {
-    Vec acc[4] = {vzero, vzero, vzero, vzero};
-    auto cur = S::loadu(current_row_buf);
-    auto top = S::loadu(top_buf);
-    PredictAll4(cur, top, ShiftLeftBytes(cur, bpp), ShiftLeftBytes(top, bpp), p);
-    S::store(paeth_data, p[3]);
-    for (int k = 0; k < 4; ++k) {
-      eval_full_vec(p[k], acc[k], st[k]);
-      st[k].saved = S::add_epi32(st[k].saved, S::sad_epu8(acc[k], vzero));
-    }
-    i = S::kWidth;
-  }
-
-  const size_t full_end_best = bytes_per_line & ~(S::kWidth - 1);
-  while (i < full_end_best) {
-    Vec acc[4] = {vzero, vzero, vzero, vzero};
-    size_t blk_end = std::min(full_end_best, i + 16 * S::kWidth);
-    for (; i < blk_end; i += S::kWidth) {
-      ptrdiff_t loff = static_cast<ptrdiff_t>(i) - static_cast<ptrdiff_t>(bpp);
-      auto cur = S::loadu(current_row_buf + i);
-      auto top = S::loadu(top_buf + i);
-      auto left = S::loadu(current_row_buf + loff);
-      auto tl = S::loadu(top_buf + loff);
-      PredictAll4(cur, top, left, tl, p);
-      S::store(paeth_data + i, p[3]);
-      for (int k = 0; k < 4; ++k) {
-        eval_full_vec(p[k], acc[k], st[k]);
-      }
-    }
-    for (int k = 0; k < 4; ++k) {
-      st[k].saved = S::add_epi32(st[k].saved, S::sad_epu8(acc[k], vzero));
-    }
-  }
-
-  size_t bytes_rem = bytes_per_line - i;
-  if (bytes_rem) {
-    PredictTailAll4(current_row_buf, top_buf, bpp, bytes_per_line, i, p);
-    S::store(paeth_data + i, p[3]);
-    for (int k = 0; k < 4; ++k) {
-      eval_tail_vec(p[k], bytes_rem, st[k]);
-    }
-  }
-  for (int k = 0; k < 4; ++k) {
-    if (st[k].run) {
-      flush_rle(st[k].run, st[k].rle);
-    }
-  }
-
-  uint8_t predictor = 1;
-  size_t best_cost =
-      st[0].rle + st[0].nrle * table.mid_nbits - hadd<true>(st[0].saved);
-  for (uint8_t k = 1; k < 4; ++k) {
-    size_t c =
-        st[k].rle + st[k].nrle * table.mid_nbits - hadd<true>(st[k].saved);
     if (c < best_cost) {
       best_cost = c;
       predictor = k + 1;
@@ -2606,8 +2322,11 @@ EncodeOneRow(size_t bytes_per_line, const unsigned char *current_row_buf,
              unsigned char *paeth_data, const HuffmanTable &table, uint32_t &s1,
              uint32_t &s2, BitWriter *__restrict writer,
              const struct FPNGEOptions *options) {
-  uint8_t predictor = SelectPredictor(bytes_per_line, current_row_buf, top_buf,
-                                      bpp, paeth_data, table, options);
+  uint8_t predictor =
+      options->predictor <= 4
+          ? options->predictor
+          : SelectPredictorApprox(bytes_per_line, current_row_buf, top_buf, bpp,
+                                  paeth_data, table.approx_nbits);
 
   writer->Write(table.first16_nbits[predictor], table.first16_bits[predictor]);
   UpdateAdler32(s1, s2, predictor);
@@ -2695,12 +2414,11 @@ CollectSymbolCounts(size_t bytes_per_line, const unsigned char *current_row_buf,
   };
 
   if (options->predictor == FPNGE_PREDICTOR_APPROX) {
-    // filter selection here seems to be slightly more effective when using the
-    // approximate selector; more investigation is probably warranted
-    static const HuffmanTable dummy_table;
-    uint8_t predictor = SelectPredictor(
-        bytes_per_line, current_row_buf, top_buf, bpp, paeth_data, dummy_table,
-        options);
+    alignas(16) static constexpr uint8_t kDefaultApproxNBits[16] = {
+        2, 6, 8, 10, 10, 12, 12, 12, 14, 14, 14, 14, 16, 16, 16, 24};
+    uint8_t predictor =
+        SelectPredictorApprox(bytes_per_line, current_row_buf, top_buf, bpp,
+                              paeth_data, kDefaultApproxNBits);
     if (predictor == 4) {
       ProcessRow<0>(bytes_per_line, paeth_data, nullptr, bpp, encode_full_cb,
                     encode_chunk_cb, adler_chunk_cb, encode_rle_cb);
@@ -2710,9 +2428,10 @@ CollectSymbolCounts(size_t bytes_per_line, const unsigned char *current_row_buf,
                  encode_rle_cb);
     }
   } else {
-    uint8_t predictor = options->predictor > 4 ? 4 : options->predictor;
-    ProcessRow(predictor, bytes_per_line, current_row_buf, top_buf, bpp,
-               encode_full_cb, encode_chunk_cb, adler_chunk_cb, encode_rle_cb);
+    assert(options->predictor >= 0 && options->predictor <= 4);
+    ProcessRow(static_cast<uint8_t>(options->predictor), bytes_per_line,
+               current_row_buf, top_buf, bpp, encode_full_cb, encode_chunk_cb,
+               adler_chunk_cb, encode_rle_cb);
   }
 }
 
@@ -3367,8 +3086,7 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
   }
   const bool swap_16 = ShouldSwap16(bytes_per_channel, options->byte_order);
   // Keep 32-bit predictor cost accumulators well below INT32_MAX/UINT32_MAX.
-  if ((effective_options.predictor == FPNGE_PREDICTOR_APPROX ||
-       effective_options.predictor == FPNGE_PREDICTOR_BEST) &&
+  if (effective_options.predictor == FPNGE_PREDICTOR_APPROX &&
       bytes_per_line >= (size_t{1} << 27)) {
     effective_options.predictor = FPNGE_PREDICTOR_FIXED_PAETH;
   }
@@ -3460,8 +3178,7 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
   alignas(kSimdWidth) unsigned char stack_pdata[4096];
   std::vector<unsigned char> pdata_buf;
   unsigned char *aligned_pdata_ptr = nullptr;
-  if (options->predictor == FPNGE_PREDICTOR_APPROX ||
-      options->predictor == FPNGE_PREDICTOR_BEST) {
+  if (options->predictor == FPNGE_PREDICTOR_APPROX) {
     if (bytes_per_line_buf <= sizeof(stack_pdata)) {
       aligned_pdata_ptr = stack_pdata;
     } else {
