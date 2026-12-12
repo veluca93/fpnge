@@ -631,6 +631,73 @@ static void ComputeCanonicalCode(const uint8_t *nbits, uint16_t *bits,
   }
 }
 
+// Exact length-limited Huffman code lengths via Moffat & Katajainen's
+// prefix-count Package-Merge (globally optimal for max_len <= 15).
+static void ComputeCodeLengthsLimited(const uint64_t *freqs, size_t n,
+                                      size_t max_len, uint8_t *nbits) {
+  constexpr size_t kMaxSyms = 286;
+  constexpr size_t kMaxList = 2 * kMaxSyms;
+  assert(n >= 1 && n <= kMaxSyms && max_len >= 1 && max_len <= 15);
+  std::fill(nbits, nbits + n, 0);
+  std::pair<uint64_t, uint16_t> leaves[kMaxSyms];
+  size_t k = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (freqs[i] > 0) {
+      leaves[k++] = {freqs[i], static_cast<uint16_t>(i)};
+    }
+  }
+  assert(k <= (size_t(1) << max_len));
+  if (k <= 1) {
+    nbits[k ? leaves[0].second : 0] = 1;
+    return;
+  }
+  std::sort(leaves, leaves + k);
+
+  uint64_t w_buf[2][kMaxList];
+  uint16_t leaf_prefix[15][kMaxList];
+  size_t prev_len = 0;
+  for (size_t lvl = 0; lvl < max_len; lvl++) {
+    const uint64_t *prev_w = w_buf[(lvl + 1) & 1];
+    uint64_t *cur_w = w_buf[lvl & 1];
+    const size_t num_pkgs = prev_len / 2;
+    size_t a = 0, b = 0, m = 0;
+    leaf_prefix[lvl][0] = 0;
+    while (a < k || b < num_pkgs) {
+      uint64_t pw = (b < num_pkgs) ? (prev_w[2 * b] + prev_w[2 * b + 1]) : 0;
+      if (b >= num_pkgs || (a < k && leaves[a].first <= pw)) {
+        cur_w[m] = leaves[a].first;
+        a++;
+      } else {
+        cur_w[m] = pw;
+        b++;
+      }
+      m++;
+      leaf_prefix[lvl][m] = static_cast<uint16_t>(a);
+    }
+    prev_len = m;
+  }
+
+  size_t take = 2 * k - 2;
+  assert(take <= prev_len);
+  for (size_t lvl = max_len; lvl-- > 0;) {
+    size_t a = leaf_prefix[lvl][take];
+    for (size_t i = 0; i < a; i++) {
+      nbits[leaves[i].second]++;
+    }
+    take = 2 * (take - a);
+  }
+  assert(take == 0);
+#ifndef NDEBUG
+  uint32_t kraft = 0;
+  for (size_t i = 0; i < k; i++) {
+    uint8_t d = nbits[leaves[i].second];
+    assert(d >= 1 && d <= max_len);
+    kraft += uint32_t(1) << (max_len - d);
+  }
+  assert(kraft == (uint32_t(1) << max_len));
+#endif
+}
+
 struct HuffmanTable {
   uint8_t nbits[286];
   uint16_t end_bits;
@@ -928,6 +995,78 @@ struct HuffmanTable {
     }
 
     FillNBits();
+  }
+};
+
+struct FullHuffmanTable {
+  alignas(64) uint8_t nbits[286];
+  alignas(64) uint16_t bits[286];
+  alignas(16) uint8_t approx_nbits[16];
+#if FPNGE_AVX512VBMI
+  alignas(64) uint8_t bits_lo[256];
+  alignas(64) uint8_t bits_hi[256];
+#else
+  alignas(16) uint8_t first16_nbits[16];
+  alignas(16) uint8_t last16_nbits_rev[16];
+  alignas(16) uint8_t first16_blo[16];
+  alignas(16) uint8_t last16_blo_rev[16];
+  alignas(16) uint8_t first16_bhi[16];
+  alignas(16) uint8_t last16_bhi_rev[16];
+  bool short_has_long;
+#endif
+  uint32_t lz77_length_nbits[259] = {};
+  uint32_t lz77_length_bits[259] = {};
+  uint16_t end_bits;
+
+  explicit FullHuffmanTable(const uint64_t *collected_data) {
+    uint64_t data[286];
+    for (size_t i = 0; i < 286; i++) {
+      data[i] = collected_data[i] + kBaselineData[i];
+    }
+    ComputeCodeLengthsLimited(data, 286, 14, nbits);
+    ComputeCanonicalCode(nbits, bits, 286);
+#if FPNGE_AVX512VBMI
+    for (size_t i = 0; i < 256; i++) {
+      bits_lo[i] = static_cast<uint8_t>(bits[i] & 0xFF);
+      bits_hi[i] = static_cast<uint8_t>(bits[i] >> 8);
+    }
+#else
+    short_has_long = false;
+    for (size_t i = 0; i < 16; i++) {
+      first16_nbits[i] = nbits[i];
+      first16_blo[i] = static_cast<uint8_t>(bits[i] & 0xFF);
+      first16_bhi[i] = static_cast<uint8_t>(bits[i] >> 8);
+      size_t j = 255 - i;
+      last16_nbits_rev[i] = nbits[j];
+      last16_blo_rev[i] = static_cast<uint8_t>(bits[j] & 0xFF);
+      last16_bhi_rev[i] = static_cast<uint8_t>(bits[j] >> 8);
+      if (nbits[i] > 8 || nbits[j] > 8) {
+        short_has_long = true;
+      }
+    }
+#endif
+    for (size_t i = 0; i < 29; i++) {
+      for (size_t j = 0; j < (1U << kLZ77NBits[i]); j++) {
+        lz77_length_nbits[kLZ77Base[i] + j] = nbits[257 + i] + kLZ77NBits[i];
+        lz77_length_bits[kLZ77Base[i] + j] =
+            bits[257 + i] | (j << nbits[257 + i]);
+      }
+    }
+    end_bits = bits[256];
+    approx_nbits[0] =
+        (nbits[0] <= 2)
+            ? static_cast<uint8_t>(std::max<int>(1, 2 * nbits[0] - 2))
+            : static_cast<uint8_t>(2 * nbits[0]);
+    for (size_t i = 1; i < 15; i++) {
+      approx_nbits[i] = nbits[i] + nbits[256 - i];
+    }
+    uint64_t mid_sum = 0, mid_cnt = 0;
+    for (size_t i = 15; i <= 241; i++) {
+      mid_sum += data[i] * nbits[i];
+      mid_cnt += data[i];
+    }
+    approx_nbits[15] = static_cast<uint8_t>(
+        std::min<uint64_t>(28, (2 * mid_sum + mid_cnt / 2) / mid_cnt));
   }
 };
 
@@ -1674,8 +1813,8 @@ PackBitsLong(typename Simd<W>::Vec nbits, typename Simd<W>::Vec bits_lo,
   auto bit_count = S::maddubs_epi16(nbits, S::set1_epi8(1));
   auto nbits01 = S::madd_epi16(bit_count, S::set1_epi16(1));
 
-  // nbits_a <= 48 as we have at most 12 bits per symbol, so the call to the
-  // writer is safe.
+  // nbits_a <= 56 as we have at most 14 bits per symbol (56 + 7 = 63 < 64),
+  // so the call to the writer is safe.
   S::store(nbits_a, nbits01);
   S::store(bits_a, bits0);
   S::store(reinterpret_cast<typename S::Vec *>(bits_a) + 1, bits1);
@@ -2951,6 +3090,236 @@ EncodeStoredRows(const void *data, size_t width, size_t row_stride, size_t y0,
   }
 }
 
+static FORCE_INLINE void WriteScalarChunk(const uint8_t *p, size_t len,
+                                          const uint8_t *nbits,
+                                          const uint16_t *bits, BitWriter &lw) {
+  size_t k = 0;
+  for (; k + 4 <= len; k += 4) {
+    uint32_t x0 = p[k], x1 = p[k + 1], x2 = p[k + 2], x3 = p[k + 3];
+    uint32_t n0 = nbits[x0], n1 = nbits[x1], n2 = nbits[x2], n3 = nbits[x3];
+    uint64_t b01 = uint64_t(bits[x0]) | (uint64_t(bits[x1]) << n0);
+    uint64_t b23 = uint64_t(bits[x2]) | (uint64_t(bits[x3]) << n2);
+    uint32_t n01 = n0 + n1;
+    lw.Write(n01 + n2 + n3, b01 | (b23 << n01));
+  }
+  for (; k < len; k++) {
+    lw.Write(nbits[p[k]], bits[p[k]]);
+  }
+}
+
+static NOINLINE void EncodeRLEFull256(size_t run, const FullHuffmanTable &table,
+                                      BitWriter *__restrict writer) {
+  BitWriter lw = *writer;
+  lw.Write(table.nbits[0], table.bits[0]);
+  ForAllRLESymbols(run, [&](size_t len, size_t count) {
+    uint32_t b = table.lz77_length_bits[len];
+    uint32_t nb = table.lz77_length_nbits[len] + 1;
+    while (count--) {
+      lw.Write(nb, b);
+    }
+  });
+  *writer = lw;
+}
+
+#if FPNGE_AVX512
+static NOINLINE void EncodePartialFull256(const Vec pdata, size_t len,
+                                          const FullHuffmanTable &table,
+                                          BitWriter *__restrict writer) {
+  alignas(64) uint8_t tmp[64];
+  Simd<64>::store(tmp, pdata);
+  BitWriter lw = *writer;
+  WriteScalarChunk(tmp, len, table.nbits, table.bits, lw);
+  *writer = lw;
+}
+
+static NOINLINE void EncodeMixedFull256(const Vec pdata, uint64_t nz,
+                                        size_t &run,
+                                        const FullHuffmanTable &table,
+                                        BitWriter *__restrict writer) {
+  alignas(64) uint8_t tmp[64];
+  Simd<64>::store(tmp, pdata);
+  BitWriter lw = *writer;
+  for (size_t lane = 0; lane < 4; ++lane) {
+    if (uint16_t(nz >> (lane * 16)) == 0) {
+      run += 16;
+    } else {
+      if (run != 0) {
+        *writer = lw;
+        EncodeRLEFull256(run, table, writer);
+        lw = *writer;
+        run = 0;
+      }
+      WriteScalarChunk(tmp + lane * 16, 16, table.nbits, table.bits, lw);
+    }
+  }
+  *writer = lw;
+}
+#endif
+
+template <size_t predictor>
+static NOINLINE void EncodeRowFull256Impl(
+    size_t bytes_per_line, const unsigned char *__restrict cur,
+    const unsigned char *__restrict top, size_t bpp,
+    const FullHuffmanTable &table, uint32_t &s1, uint32_t &s2,
+    BitWriter *__restrict writer) {
+  using S = DefaultSimd;
+  SimdAdler32 adler(s1, s2, 1);
+  BitWriter lw = *writer;
+
+#if FPNGE_AVX512VBMI
+  const __m512i n0 = S::load(table.nbits + 0), n1 = S::load(table.nbits + 64),
+                n2 = S::load(table.nbits + 128),
+                n3 = S::load(table.nbits + 192);
+  const __m512i l0 = S::load(table.bits_lo + 0),
+                l1 = S::load(table.bits_lo + 64),
+                l2 = S::load(table.bits_lo + 128),
+                l3 = S::load(table.bits_lo + 192);
+  const __m512i h0 = S::load(table.bits_hi + 0),
+                h1 = S::load(table.bits_hi + 64),
+                h2 = S::load(table.bits_hi + 128),
+                h3 = S::load(table.bits_hi + 192);
+#else
+  const Vec f16_nb =
+      S::bcast128(_mm_load_si128((const __m128i *)table.first16_nbits));
+  const Vec l16_nb =
+      S::bcast128(_mm_load_si128((const __m128i *)table.last16_nbits_rev));
+  const Vec f16_lo =
+      S::bcast128(_mm_load_si128((const __m128i *)table.first16_blo));
+  const Vec l16_lo =
+      S::bcast128(_mm_load_si128((const __m128i *)table.last16_blo_rev));
+  const bool short_has_long = table.short_has_long;
+#endif
+  auto partial_cb = [&](const Vec pdata, size_t n) FORCE_INLINE_LAMBDA {
+#if FPNGE_AVX512
+    *writer = lw;
+    EncodePartialFull256(pdata, n, table, writer);
+    lw = *writer;
+#else
+    alignas(S::kWidth) uint8_t tmp[S::kWidth];
+    S::store(tmp, pdata);
+    WriteScalarChunk(tmp, n, table.nbits, table.bits, lw);
+#endif
+  };
+  auto full_cb = [&](const Vec pdata) FORCE_INLINE_LAMBDA {
+#if FPNGE_AVX512VBMI
+    __mmask64 hi = _mm512_movepi8_mask(pdata);
+    __m512i nb = S::mask_mov_epi8(_mm512_permutex2var_epi8(n0, pdata, n1), hi,
+                                  _mm512_permutex2var_epi8(n2, pdata, n3));
+    __m512i blo = S::mask_mov_epi8(_mm512_permutex2var_epi8(l0, pdata, l1), hi,
+                                   _mm512_permutex2var_epi8(l2, pdata, l3));
+    if (_mm512_cmpgt_epu8_mask(nb, S::set1_epi8(8)) != 0) {
+      __m512i bhi = S::mask_mov_epi8(_mm512_permutex2var_epi8(h0, pdata, h1),
+                                     hi, _mm512_permutex2var_epi8(h2, pdata, h3));
+      WriteBitsLong<64>(nb, blo, bhi, 64, lw);
+    } else {
+      WriteBitsShort<64>(nb, blo, 64, lw);
+    }
+#else
+    auto idx_lo = S::adds_epu8(pdata, S::set1_epi8(0x70));
+    auto idx_hi =
+        S::adds_epu8(S::bit_xor(pdata, S::set1_epi8(-1)), S::set1_epi8(0x70));
+#if FPNGE_AVX512
+    bool all_short = S::movepi8_mask(S::bit_and(idx_lo, idx_hi)) == 0;
+#else
+    bool all_short = S::movemask_epi8(S::bit_and(idx_lo, idx_hi)) == 0;
+#endif
+    if (all_short) {
+      auto nb = S::bit_or(S::shuffle_epi8(f16_nb, idx_lo),
+                          S::shuffle_epi8(l16_nb, idx_hi));
+      auto blo = S::bit_or(S::shuffle_epi8(f16_lo, idx_lo),
+                           S::shuffle_epi8(l16_lo, idx_hi));
+      if (short_has_long &&
+#if FPNGE_AVX512
+          _mm512_cmpgt_epu8_mask(nb, S::set1_epi8(8)) != 0
+#else
+          S::movemask_epi8(S::adds_epu8(nb, S::set1_epi8(119))) != 0
+#endif
+      ) {
+        auto f16_hi =
+            S::bcast128(_mm_load_si128((const __m128i *)table.first16_bhi));
+        auto l16_hi =
+            S::bcast128(_mm_load_si128((const __m128i *)table.last16_bhi_rev));
+        auto bhi = S::bit_or(S::shuffle_epi8(f16_hi, idx_lo),
+                             S::shuffle_epi8(l16_hi, idx_hi));
+        WriteBitsLong<S::kWidth>(nb, blo, bhi, S::kWidth, lw);
+      } else {
+        WriteBitsShort<S::kWidth>(nb, blo, S::kWidth, lw);
+      }
+    } else {
+      alignas(S::kWidth) uint8_t tmp[S::kWidth];
+      S::store(tmp, pdata);
+      WriteScalarChunk(tmp, S::kWidth, table.nbits, table.bits, lw);
+    }
+#endif
+  };
+  auto adler_cb = [&](const Vec pdata, size_t n, size_t,
+                      bool is_zero) FORCE_INLINE_LAMBDA {
+    if (is_zero) {
+      adler.UpdateZeroVec();
+    } else {
+      adler.UpdateVec(pdata, n);
+    }
+  };
+  auto rle_cb = [&](size_t run) FORCE_INLINE_LAMBDA {
+    *writer = lw;
+    EncodeRLEFull256(run, table, writer);
+    lw = *writer;
+  };
+#if FPNGE_AVX512
+  auto mixed_cb = [&](const Vec pdata, uint64_t nz,
+                      size_t &run) FORCE_INLINE_LAMBDA {
+    *writer = lw;
+    EncodeMixedFull256(pdata, nz, run, table, writer);
+    lw = *writer;
+  };
+  ProcessRow<predictor>(bytes_per_line, cur, top, bpp, full_cb, partial_cb,
+                        adler_cb, rle_cb, mixed_cb);
+#else
+  ProcessRow<predictor>(bytes_per_line, cur, top, bpp, full_cb, partial_cb,
+                        adler_cb, rle_cb);
+#endif
+  adler.Flush();
+  s1 = adler.s1;
+  s2 = adler.s2;
+  *writer = lw;
+}
+
+static void EncodeOneRowFull256(size_t bytes_per_line,
+                                const unsigned char *cur,
+                                const unsigned char *top, size_t bpp,
+                                unsigned char *paeth_data,
+                                const FullHuffmanTable &table, uint32_t &s1,
+                                uint32_t &s2, BitWriter *__restrict writer,
+                                const struct FPNGEOptions *options) {
+  uint8_t pred = options->predictor <= 4
+                     ? options->predictor
+                     : SelectPredictorApprox(bytes_per_line, cur, top, bpp,
+                                             paeth_data, table.approx_nbits);
+  writer->Write(table.nbits[pred], table.bits[pred]);
+  UpdateAdler32(s1, s2, pred);
+
+  if (options->predictor > 4 && pred == 4) {
+    EncodeRowFull256Impl<0>(bytes_per_line, paeth_data, nullptr, bpp, table, s1,
+                            s2, writer);
+  } else if (pred == 1) {
+    EncodeRowFull256Impl<1>(bytes_per_line, cur, top, bpp, table, s1, s2,
+                            writer);
+  } else if (pred == 2) {
+    EncodeRowFull256Impl<2>(bytes_per_line, cur, top, bpp, table, s1, s2,
+                            writer);
+  } else if (pred == 3) {
+    EncodeRowFull256Impl<3>(bytes_per_line, cur, top, bpp, table, s1, s2,
+                            writer);
+  } else if (pred == 4) {
+    EncodeRowFull256Impl<4>(bytes_per_line, cur, top, bpp, table, s1, s2,
+                            writer);
+  } else {
+    assert(pred == 0);
+    EncodeRowFull256Impl<0>(bytes_per_line, cur, top, bpp, table, s1, s2,
+                            writer);
+  }
+}
+
 } // namespace
 
 #ifdef FPNGE_SELF_INCLUDE
@@ -2991,6 +3360,7 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
       (options->channel_order != FPNGE_ORDER_RGB &&
        options->channel_order != FPNGE_ORDER_BGR) ||
       static_cast<unsigned char>(options->byte_order) > FPNGE_ENDIAN_NATIVE ||
+      (options->full_huffman != 0 && options->full_huffman != 1) ||
       (options->cicp_colorspace != FPNGE_CICP_NONE &&
        options->cicp_colorspace != FPNGE_CICP_PQ)) {
     return 0;
@@ -3180,31 +3550,43 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
                           striped_counts[2][s] + striped_counts[3][s];
     }
 
-    HuffmanTable huffman_table(symbol_counts);
+    auto emit_block = [&](const auto &tbl, auto &&encode_row) {
+      if (ShouldUseStoredBlock(bh, sampled_rows, bytes_per_line, symbol_counts,
+                               tbl.nbits, filter_sym)) {
+        EncodeStoredRows(data, width, row_stride, by0, by1, num_channels,
+                         bytes_per_channel, bytes_per_line, options, swap_16,
+                         is_last, s1, s2, idat);
+        return;
+      }
+      writer.Write(3, is_last ? 0b101 : 0b100);
+      WriteHuffmanCode(tbl.nbits, &writer);
 
-    if (ShouldUseStoredBlock(bh, sampled_rows, bytes_per_line, symbol_counts,
-                             huffman_table.nbits, filter_sym)) {
-      EncodeStoredRows(data, width, row_stride, by0, by1, num_channels,
-                       bytes_per_channel, bytes_per_line, options, swap_16,
-                       is_last, s1, s2, idat);
-      continue;
+      size_t enc_last = ~size_t(0);
+      for (size_t y = by0; y < by1; y++) {
+        const unsigned char *current_row_buf, *top_buf;
+        get_row_cached(y, enc_last, current_row_buf, top_buf);
+        encode_row(current_row_buf, top_buf);
+        idat.Update();
+      }
+
+      writer.Write(tbl.nbits[256], tbl.end_bits);
+    };
+
+    if (options->full_huffman) {
+      FullHuffmanTable table(symbol_counts);
+      emit_block(table, [&](const unsigned char *cur, const unsigned char *top) {
+        EncodeOneRowFull256(bytes_per_line, cur, top, bpp, aligned_pdata_ptr,
+                            table, s1, s2, &writer, options);
+      });
+    } else {
+      HuffmanTable huffman_table(symbol_counts);
+      emit_block(huffman_table,
+                 [&](const unsigned char *cur, const unsigned char *top) {
+                   EncodeOneRow(bytes_per_line, cur, top, bpp,
+                                aligned_pdata_ptr, huffman_table, s1, s2,
+                                &writer, options);
+                 });
     }
-
-    writer.Write(3, is_last ? 0b101 : 0b100);
-    WriteHuffmanCode(huffman_table.nbits, &writer);
-
-    size_t enc_last = ~size_t(0);
-    for (size_t y = by0; y < by1; y++) {
-      const unsigned char *current_row_buf, *top_buf;
-      get_row_cached(y, enc_last, current_row_buf, top_buf);
-
-      EncodeOneRow(bytes_per_line, current_row_buf, top_buf, bpp,
-                   aligned_pdata_ptr, huffman_table, s1, s2, &writer, options);
-
-      idat.Update();
-    }
-
-    writer.Write(huffman_table.nbits[256], huffman_table.end_bits);
   }
 
   writer.ZeroPadToByte();
