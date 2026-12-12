@@ -64,8 +64,25 @@
 #define FPNGE_COMPILE_PCLMUL 0
 #endif
 
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) &&  \
-    defined(__AVX2__)
+#if (defined(__clang__) && __clang_major__ >= 18 && __clang_major__ <= 21) ||  \
+    (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 14 &&             \
+     __GNUC__ <= 15)
+#define FPNGE_HAS_EVEX512_FEATURE 1
+#define FPNGE_EVEX512_TARGET ",evex512"
+#else
+#define FPNGE_HAS_EVEX512_FEATURE 0
+#define FPNGE_EVEX512_TARGET ""
+#endif
+
+#if (defined(__EVEX256__) && !defined(__EVEX512__)) ||                         \
+    (FPNGE_HAS_EVEX512_FEATURE && defined(__AVX512F__) && !defined(__EVEX512__))
+#define FPNGE_ALLOW_EVEX512 0
+#else
+#define FPNGE_ALLOW_EVEX512 1
+#endif
+
+#if FPNGE_ALLOW_EVEX512 && defined(__AVX512F__) && defined(__AVX512BW__) &&    \
+    defined(__AVX512VL__) && defined(__AVX2__)
 #define FPNGE_COMPILE_AVX512 1
 #else
 #define FPNGE_COMPILE_AVX512 0
@@ -83,8 +100,21 @@
 #define FPNGE_COMPILE_VPCLMULQDQ 0
 #endif
 
-#if FPNGE_COMPILE_AVX512 && FPNGE_COMPILE_AVX2 && defined(__BMI2__) &&         \
-    FPNGE_COMPILE_PCLMUL
+#if !FPNGE_ALLOW_EVEX512 ||                                                    \
+    (FPNGE_COMPILE_AVX512 && FPNGE_COMPILE_AVX2 && defined(__BMI2__) &&        \
+     FPNGE_COMPILE_PCLMUL && FPNGE_COMPILE_AVX512VBMI &&                       \
+     FPNGE_COMPILE_VPCLMULQDQ)
+#define FPNGE_NEED_AVX512VBMI_DISPATCH 0
+#elif (defined(__clang__) && __clang_major__ >= 11) ||                         \
+    (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 8)
+#define FPNGE_NEED_AVX512VBMI_DISPATCH 1
+#else
+#define FPNGE_NEED_AVX512VBMI_DISPATCH 0
+#endif
+
+#if !FPNGE_ALLOW_EVEX512 ||                                                    \
+    (FPNGE_COMPILE_AVX512 && FPNGE_COMPILE_AVX2 && defined(__BMI2__) &&        \
+     FPNGE_COMPILE_PCLMUL)
 #define FPNGE_NEED_AVX512_DISPATCH 0
 #else
 #define FPNGE_NEED_AVX512_DISPATCH 1
@@ -97,9 +127,12 @@
 #define FPNGE_NEED_AVX2_DISPATCH 1
 #endif
 
-#if (defined(__clang__) || defined(__GNUC__)) && !defined(_MSC_VER) &&         \
-    defined(PLATFORM_AMD64) && (defined(__SSE4_1__) || FPNGE_COMPILE_AVX2) &&  \
-    (FPNGE_NEED_AVX2_DISPATCH || FPNGE_NEED_AVX512_DISPATCH) &&                \
+#if ((defined(__clang__) && __clang_major__ >= 5) ||                           \
+     (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 6)) &&           \
+    !defined(_MSC_VER) && defined(PLATFORM_AMD64) &&                           \
+    (defined(__SSE4_1__) || FPNGE_COMPILE_AVX2) &&                             \
+    (FPNGE_NEED_AVX2_DISPATCH || FPNGE_NEED_AVX512_DISPATCH ||                 \
+     FPNGE_NEED_AVX512VBMI_DISPATCH) &&                                        \
     !defined(FPNGE_DISABLE_DYNAMIC_DISPATCH)
 #define FPNGE_ENABLE_DYNAMIC_DISPATCH 1
 #else
@@ -159,21 +192,25 @@ namespace avx2 {
 #if FPNGE_NEED_AVX512_DISPATCH
 #ifdef __clang__
 #pragma clang attribute push(                                                  \
-    __attribute__((                                                            \
-        target("avx,avx2,pclmul,bmi2,avx512f,avx512bw,avx512vl"))),            \
+    __attribute__((target("avx,avx2,pclmul,bmi2,avx512f,avx512bw,avx512vl"     \
+                          FPNGE_EVEX512_TARGET))),                             \
     apply_to = function)
 #elif defined(__GNUC__)
 #pragma GCC push_options
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpsabi"
+#if FPNGE_HAS_EVEX512_FEATURE
+#pragma GCC target("avx,avx2,pclmul,bmi2,avx512f,avx512bw,avx512vl,evex512")
+#else
 #pragma GCC target("avx,avx2,pclmul,bmi2,avx512f,avx512bw,avx512vl")
+#endif
 #endif
 namespace avx512 {
 #define FPNGE_AVX2 1
 #define FPNGE_PCLMUL 1
 #define FPNGE_AVX512 1
-#define FPNGE_AVX512VBMI (FPNGE_COMPILE_AVX512 && FPNGE_COMPILE_AVX512VBMI)
-#define FPNGE_VPCLMULQDQ (FPNGE_COMPILE_AVX512 && FPNGE_COMPILE_VPCLMULQDQ)
+#define FPNGE_AVX512VBMI 0
+#define FPNGE_VPCLMULQDQ 0
 #include "fpnge.cc"
 #undef FPNGE_AVX2
 #undef FPNGE_PCLMUL
@@ -188,6 +225,44 @@ namespace avx512 {
 #pragma GCC pop_options
 #endif
 #endif // FPNGE_NEED_AVX512_DISPATCH
+
+#if FPNGE_NEED_AVX512VBMI_DISPATCH
+#ifdef __clang__
+#pragma clang attribute push(                                                  \
+    __attribute__((target(                                                     \
+        "avx,avx2,pclmul,bmi2,avx512f,avx512bw,avx512vl,avx512vbmi,"           \
+        "vpclmulqdq" FPNGE_EVEX512_TARGET))),                                  \
+    apply_to = function)
+#elif defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpsabi"
+#if FPNGE_HAS_EVEX512_FEATURE
+#pragma GCC target("avx,avx2,pclmul,bmi2,avx512f,avx512bw,avx512vl,avx512vbmi,vpclmulqdq,evex512")
+#else
+#pragma GCC target("avx,avx2,pclmul,bmi2,avx512f,avx512bw,avx512vl,avx512vbmi,vpclmulqdq")
+#endif
+#endif
+namespace avx512vbmi {
+#define FPNGE_AVX2 1
+#define FPNGE_PCLMUL 1
+#define FPNGE_AVX512 1
+#define FPNGE_AVX512VBMI 1
+#define FPNGE_VPCLMULQDQ 1
+#include "fpnge.cc"
+#undef FPNGE_AVX2
+#undef FPNGE_PCLMUL
+#undef FPNGE_AVX512
+#undef FPNGE_AVX512VBMI
+#undef FPNGE_VPCLMULQDQ
+} // namespace avx512vbmi
+#ifdef __clang__
+#pragma clang attribute pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#pragma GCC pop_options
+#endif
+#endif // FPNGE_NEED_AVX512VBMI_DISPATCH
 } // namespace
 
 using EncodeImplFn = size_t (*)(size_t, size_t, const void *, size_t, size_t,
@@ -198,11 +273,19 @@ static NOINLINE EncodeImplFn SelectEncodeImpl() {
   __builtin_cpu_init();
   if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("pclmul") &&
       __builtin_cpu_supports("bmi2")) {
-#if FPNGE_NEED_AVX512_DISPATCH
+#if FPNGE_NEED_AVX512_DISPATCH || FPNGE_NEED_AVX512VBMI_DISPATCH
     if (__builtin_cpu_supports("avx512f") &&
         __builtin_cpu_supports("avx512bw") &&
         __builtin_cpu_supports("avx512vl")) {
+#if FPNGE_NEED_AVX512VBMI_DISPATCH
+      if (__builtin_cpu_supports("avx512vbmi") &&
+          __builtin_cpu_supports("vpclmulqdq")) {
+        return &avx512vbmi::FPNGEEncodeImpl;
+      }
+#endif
+#if FPNGE_NEED_AVX512_DISPATCH
       return &avx512::FPNGEEncodeImpl;
+#endif
     }
 #endif
 #if FPNGE_NEED_AVX2_DISPATCH
