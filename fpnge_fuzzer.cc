@@ -154,12 +154,20 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
   size_t width = 1;
   size_t height = 1;
+  bool is_multiblock = false;
   if (size_mode < 14) {
     width = fdp.ConsumeIntegralInRange<size_t>(1, 32);
     height = fdp.ConsumeIntegralInRange<size_t>(1, 16);
   } else if (size_mode == 14) {
     width = fdp.ConsumeIntegralInRange<size_t>(1, 4096);
     height = fdp.ConsumeIntegralInRange<size_t>(1, 4);
+  } else if (fdp.ConsumeIntegralInRange<uint8_t>(0, 15) == 0) {
+    // Occasionally exceed the 4 MiB / height >= 256 multi-block DEFLATE
+    // threshold, including mixed compressible/incompressible halves.
+    is_multiblock = true;
+    const size_t bpp = num_channels * bytes_per_channel;
+    width = (16384 + bpp - 1) / bpp + fdp.ConsumeIntegralInRange<size_t>(0, 16);
+    height = fdp.ConsumeIntegralInRange<size_t>(256, 264);
   } else {
     width = fdp.ConsumeIntegralInRange<size_t>(1, 8);
     height = fdp.ConsumeIntegralInRange<size_t>(1, 2048);
@@ -229,7 +237,24 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   const std::vector<uint8_t> remaining = fdp.ConsumeRemainingBytes<uint8_t>();
 
   std::vector<uint8_t> raw_pixels(input_size, fill_byte);
-  if (!remaining.empty()) {
+  if (is_multiblock && tile_input) {
+    // Mix compressible and incompressible halves to exercise dynamic<->stored
+    // multi-block transitions.
+    const size_t split = (height / 2) * row_stride;
+    const bool random_first = (fill_byte & 1u) != 0;
+    const size_t lo = random_first ? 0 : split;
+    const size_t hi = random_first ? split : input_size;
+    uint32_t rng = 0x9E3779B9u ^ static_cast<uint32_t>(flags);
+    if (rng == 0) {
+      rng = 1;
+    }
+    for (size_t i = lo; i < hi; ++i) {
+      rng ^= rng << 13;
+      rng ^= rng >> 17;
+      rng ^= rng << 5;
+      raw_pixels[i] = static_cast<uint8_t>(rng);
+    }
+  } else if (!remaining.empty()) {
     if (tile_input) {
       for (size_t i = 0; i < raw_pixels.size(); ++i) {
         raw_pixels[i] = remaining[i % remaining.size()];
@@ -258,6 +283,14 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
       FAIL("FPNGEEncode accepted undersized output_size=%zu < alloc_size=%zu",
            alloc_size - 1, alloc_size);
     }
+  }
+  if (FPNGEEncode(bytes_per_channel, num_channels, raw_pixels.data(), 0,
+                  row_stride, height, output.data(), output.size(),
+                  use_default_options ? nullptr : &options) != 0 ||
+      FPNGEEncode(bytes_per_channel, num_channels, raw_pixels.data(), width,
+                  bytes_per_line - 1, height, output.data(), output.size(),
+                  use_default_options ? nullptr : &options) != 0) {
+    FAIL("FPNGEEncode accepted invalid dimensions or stride");
   }
 
   const size_t encoded_size = FPNGEEncode(

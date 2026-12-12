@@ -2892,12 +2892,12 @@ struct IdatWriter {
 };
 
 static NOINLINE void
-EncodeStoredRows(const void *data, size_t width, size_t row_stride,
-                 size_t height, size_t num_channels, size_t bytes_per_channel,
+EncodeStoredRows(const void *data, size_t width, size_t row_stride, size_t y0,
+                 size_t y1, size_t num_channels, size_t bytes_per_channel,
                  size_t bytes_per_line, const struct FPNGEOptions *options,
-                 bool swap_16, uint32_t &s1, uint32_t &s2, IdatWriter &idat) {
-  assert(idat.writer.bits_in_buffer == 0);
-  uint64_t stream_rem = uint64_t(height) * (1 + bytes_per_line);
+                 bool swap_16, bool is_last, uint32_t &s1, uint32_t &s2,
+                 IdatWriter &idat) {
+  uint64_t stream_rem = uint64_t(y1 - y0) * (1 + bytes_per_line);
   size_t blk_rem = 0;
   auto emit = [&](const unsigned char *p, size_t n) {
     while (n > 0) {
@@ -2906,11 +2906,12 @@ EncodeStoredRows(const void *data, size_t width, size_t row_stride,
             static_cast<size_t>(std::min<uint64_t>(65535, stream_rem));
         uint16_t len = uint16_t(chunk);
         uint16_t nlen = uint16_t(~len);
-        const unsigned char hdr[5] = {uint8_t(chunk == stream_rem),
-                                      uint8_t(len), uint8_t(len >> 8),
+        const unsigned char hdr[4] = {uint8_t(len), uint8_t(len >> 8),
                                       uint8_t(nlen), uint8_t(nlen >> 8)};
         idat.Update();
-        idat.writer.WriteBytes(reinterpret_cast<const char *>(hdr), 5);
+        idat.writer.Write(3, (is_last && chunk == stream_rem) ? 0b001 : 0b000);
+        idat.writer.ZeroPadToByte();
+        idat.writer.WriteBytes(reinterpret_cast<const char *>(hdr), 4);
         blk_rem = chunk;
       }
       size_t take = std::min(n, blk_rem);
@@ -2925,7 +2926,7 @@ EncodeStoredRows(const void *data, size_t width, size_t row_stride,
       swap_16 ||
       (options->channel_order != FPNGE_ORDER_RGB && num_channels > 2);
   std::vector<unsigned char> row_buf(need_copy ? bytes_per_line : 0);
-  for (size_t y = 0; y < height; y++) {
+  for (size_t y = y0; y < y1; y++) {
     const unsigned char *row =
         static_cast<const unsigned char *>(data) + row_stride * y;
     if (need_copy) {
@@ -3037,9 +3038,9 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
   };
 
   if (options->predictor == FPNGE_PREDICTOR_STORED) {
-    EncodeStoredRows(data, width, row_stride, height, num_channels,
-                     bytes_per_channel, bytes_per_line, options, swap_16, s1,
-                     s2, idat);
+    EncodeStoredRows(data, width, row_stride, 0, height, num_channels,
+                     bytes_per_channel, bytes_per_line, options, swap_16,
+                     /*is_last=*/true, s1, s2, idat);
     return finish_png();
   }
 
@@ -3113,74 +3114,90 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
     }
   };
 
-  uint64_t symbol_counts[286] = {};
-  uint64_t striped_counts[4][256] = {};
-
-  // Sample rows in the center of the image.
-  size_t y0 = static_cast<size_t>(
-      (static_cast<uint64_t>(height) * (127 - options->huffman_sample)) / 256);
-  size_t y1 = static_cast<size_t>(
-      (static_cast<uint64_t>(height) * (129 + options->huffman_sample)) / 256);
-  if (y1 == 0 && height > 0) { // for 1 pixel high images
-    y1 = 1;
-  }
-
-  size_t sampled_rows = 0;
-  for (size_t y = y0; y < y1; y++) {
-    if (y == y0 && y != 0) {
-      if (!zero_copy) {
-        const unsigned char *current_row_buf, *top_buf;
-        get_row(y, current_row_buf, top_buf);
+  auto get_row_cached = [&](size_t y, size_t &last_copied,
+                            const unsigned char *&cur,
+                            const unsigned char *&top) FORCE_INLINE_LAMBDA {
+    if (!zero_copy) {
+      if (y == 0) {
+        memset(aligned_buf_ptr + bytes_per_line_buf, 0, bytes_per_line);
+      } else if (last_copied != y - 1) {
+        get_row(y - 1, cur, top);
       }
-      continue;
     }
-    const unsigned char *current_row_buf, *top_buf;
-    get_row(y, current_row_buf, top_buf);
-
-    CollectSymbolCounts(bytes_per_line, current_row_buf, top_buf, bpp,
-                        aligned_pdata_ptr, symbol_counts, striped_counts,
-                        options);
-    sampled_rows++;
-  }
-  for (size_t s = 0; s < 256; s++) {
-    symbol_counts[s] += striped_counts[0][s] + striped_counts[1][s] +
-                        striped_counts[2][s] + striped_counts[3][s];
-  }
-
-  if (!zero_copy) {
-    memset(buf.data(), 0, buf.size());
-  }
-
-  HuffmanTable huffman_table(symbol_counts);
+    get_row(y, cur, top);
+    last_copied = y;
+  };
 
   const uint8_t filter_sym =
       static_cast<unsigned char>(options->predictor) <= 4
           ? static_cast<uint8_t>(options->predictor)
           : 4;
-  if (ShouldUseStoredBlock(height, sampled_rows, bytes_per_line, symbol_counts,
-                           huffman_table, filter_sym)) {
-    EncodeStoredRows(data, width, row_stride, height, num_channels,
-                     bytes_per_channel, bytes_per_line, options, swap_16, s1,
-                     s2, idat);
-    return finish_png();
+
+  const uint64_t raw_bytes = uint64_t(height) * (1 + bytes_per_line);
+  size_t num_blocks = 1;
+  if (height >= 256 && raw_bytes >= (size_t(4) << 20)) {
+    num_blocks = static_cast<size_t>(
+        std::min<uint64_t>(8, raw_bytes / (size_t(2) << 20)));
   }
 
-  // Single block, dynamic huffman
-  writer.Write(3, 0b101);
-  WriteHuffmanCode(huffman_table, &writer);
+  for (size_t blk = 0; blk < num_blocks; blk++) {
+    const size_t by0 =
+        static_cast<size_t>((static_cast<uint64_t>(height) * blk) / num_blocks);
+    const size_t by1 = static_cast<size_t>(
+        (static_cast<uint64_t>(height) * (blk + 1)) / num_blocks);
+    const size_t bh = by1 - by0;
+    const bool is_last = (blk + 1 == num_blocks);
 
-  for (size_t y = 0; y < height; y++) {
-    const unsigned char *current_row_buf, *top_buf;
-    get_row(y, current_row_buf, top_buf);
+    uint64_t symbol_counts[286] = {};
+    uint64_t striped_counts[4][256] = {};
 
-    EncodeOneRow(bytes_per_line, current_row_buf, top_buf, bpp,
-                 aligned_pdata_ptr, huffman_table, s1, s2, &writer, options);
+    size_t sy0 = static_cast<size_t>(
+        (static_cast<uint64_t>(bh) * (127 - options->huffman_sample)) / 256);
+    size_t sy1 = static_cast<size_t>(
+        (static_cast<uint64_t>(bh) * (129 + options->huffman_sample)) / 256);
+    size_t n_sample =
+        std::min(bh, std::max<size_t>(bh >= 4 ? 4 : 1, sy1 - sy0));
+    size_t step = (bh > n_sample && n_sample > 0) ? (bh / n_sample) : 1;
+    size_t sample_last = ~size_t(0), sampled_rows = 0;
+    for (size_t y = by0 + step / 2; y < by1 && sampled_rows < n_sample;
+         y += step, sampled_rows++) {
+      const unsigned char *current_row_buf, *top_buf;
+      get_row_cached(y, sample_last, current_row_buf, top_buf);
+      CollectSymbolCounts(bytes_per_line, current_row_buf, top_buf, bpp,
+                          aligned_pdata_ptr, symbol_counts, striped_counts,
+                          options);
+    }
+    for (size_t s = 0; s < 256; s++) {
+      symbol_counts[s] += striped_counts[0][s] + striped_counts[1][s] +
+                          striped_counts[2][s] + striped_counts[3][s];
+    }
 
-    idat.Update();
+    HuffmanTable huffman_table(symbol_counts);
+
+    if (ShouldUseStoredBlock(bh, sampled_rows, bytes_per_line, symbol_counts,
+                             huffman_table, filter_sym)) {
+      EncodeStoredRows(data, width, row_stride, by0, by1, num_channels,
+                       bytes_per_channel, bytes_per_line, options, swap_16,
+                       is_last, s1, s2, idat);
+      continue;
+    }
+
+    writer.Write(3, is_last ? 0b101 : 0b100);
+    WriteHuffmanCode(huffman_table, &writer);
+
+    size_t enc_last = ~size_t(0);
+    for (size_t y = by0; y < by1; y++) {
+      const unsigned char *current_row_buf, *top_buf;
+      get_row_cached(y, enc_last, current_row_buf, top_buf);
+
+      EncodeOneRow(bytes_per_line, current_row_buf, top_buf, bpp,
+                   aligned_pdata_ptr, huffman_table, s1, s2, &writer, options);
+
+      idat.Update();
+    }
+
+    writer.Write(huffman_table.nbits[256], huffman_table.end_bits);
   }
-
-  // EOB
-  writer.Write(huffman_table.nbits[256], huffman_table.end_bits);
 
   writer.ZeroPadToByte();
   return finish_png();

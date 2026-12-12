@@ -120,11 +120,11 @@ static inline size_t FPNGEOutputAllocSize(size_t bytes_per_channel,
     return 0;
   }
   size_t row_bound = 2 * bpp * width + 1;
-  if (height > (max_sz - 1024) / row_bound) {
+  if (height > (max_sz - 2048) / row_bound) {
     return 0;
   }
   // likely an overestimate
-  size_t total = 1024 + row_bound * height;
+  size_t total = 2048 + row_bound * height;
   size_t idat_overhead = (total / (size_t)(16u << 20)) * 12;
   if (idat_overhead > max_sz - total) {
     return 0;
