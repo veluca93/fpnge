@@ -33,6 +33,10 @@ run_superfast() {
   ./build/fpnge -1 "$@"
 }
 
+run_stored() {
+  ./build/fpnge -0 "$@"
+}
+
 FAILURES=0
 CASES=0
 
@@ -41,7 +45,7 @@ trap 'rm -rf "$TMPDIR_TEST"' EXIT
 
 run_testcase() {
   "run_$1" "$2" "$TMPDIR_TEST/fast.png"
-  compare -metric pae "$FILE" "$TMPDIR_TEST/fast.png" null: 2> "$TMPDIR_TEST/pae" && status=0 || status=1
+  compare -metric pae "$2" "$TMPDIR_TEST/fast.png" null: 2> "$TMPDIR_TEST/pae" && status=0 || status=1
   if [ "$status" -eq 0 ]
   then
     echo -e "\033[0;32m$1 $2\033[;m"
@@ -56,7 +60,7 @@ run_testcase() {
 for BUILD in default
 do
   "prepare_$BUILD"
-  for SETTING in default approxpred fast superfast
+  for SETTING in default approxpred fast superfast stored
   do
     for FILE in testdata/terminal.png $(find jxl_testdata -name '*.png')
     do

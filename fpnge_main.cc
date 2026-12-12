@@ -18,7 +18,6 @@
 #include <string.h>
 
 #include <chrono>
-#include <thread>
 #include <vector>
 
 #include "fpnge.h"
@@ -48,11 +47,12 @@ int main(int argc, char **argv) {
     if (argv[arg_p][0] != '-')
       break;
     char opt = argv[arg_p][1];
-    if (opt >= '0' && opt <= '0' + FPNGE_COMPRESS_LEVEL_BEST) {
+    if (opt >= '0' && opt <= '0' + FPNGE_COMPRESS_LEVEL_BEST &&
+        argv[arg_p][2] == '\0') {
       comp_level = opt - '0';
     } else if (opt == 'r') {
       const char *val = argv[arg_p] + 2;
-      if (*val == '\0' || *val == '-') {
+      if (*val < '0' || *val > '9') {
         return print_usage(argv[0]);
       }
       errno = 0;
@@ -62,7 +62,7 @@ int main(int argc, char **argv) {
         return print_usage(argv[0]);
       }
       num_reps = static_cast<size_t>(parsed);
-    } else if (opt == 'p' && argv[arg_p][2] == 'q') {
+    } else if (strcmp(argv[arg_p], "-pq") == 0) {
       cicp_colorspace = FPNGE_CICP_PQ;
     } else {
       return print_usage(argv[0]);
@@ -175,16 +175,22 @@ int main(int argc, char **argv) {
       encoded_size = FPNGEEncode(bytes_per_channel, num_c, png, width,
                                  width * num_c * bytes_per_channel, height,
                                  encoded, alloc_size, &options);
+      if (encoded_size == 0) {
+        break;
+      }
     }
     auto stop = std::chrono::high_resolution_clock::now();
-    float us =
-        std::chrono::duration_cast<std::chrono::microseconds>(stop - start)
-            .count();
-    size_t pixels = size_t{width} * size_t{height} * num_reps;
-    float mps = pixels / us;
-    fprintf(stderr, "%10.3f MP/s\n", mps);
-    fprintf(stderr, "%10.3f bits/pixel\n",
-            encoded_size * 8.0 / float(width) / float(height));
+    if (encoded_size != 0) {
+      double us =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(stop - start)
+              .count() /
+          1000.0;
+      double pixels = double(width) * double(height) * double(num_reps);
+      double mps = us > 0.0 ? pixels / us : 0.0;
+      fprintf(stderr, "%10.3f MP/s\n", mps);
+      fprintf(stderr, "%10.3f bits/pixel\n",
+              encoded_size * 8.0 / double(width) / double(height));
+    }
   } else {
     encoded_size = FPNGEEncode(bytes_per_channel, num_c, png, width,
                                width * num_c * bytes_per_channel, height,
