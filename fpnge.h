@@ -28,7 +28,6 @@ enum FPNGEOptionsPredictor {
   FPNGE_PREDICTOR_FIXED_AVG,
   FPNGE_PREDICTOR_FIXED_PAETH,
   FPNGE_PREDICTOR_APPROX,
-  FPNGE_PREDICTOR_BEST,
   FPNGE_PREDICTOR_STORED // Uncompressed deflate stored blocks (PNG filter 0)
 };
 
