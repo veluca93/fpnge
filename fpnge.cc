@@ -1424,6 +1424,17 @@ struct CostLuts {
   __m512i short_saved;
   explicit FORCE_INLINE CostLuts(const HuffmanTable &table)
       : short_saved(S::load(table.short_saved_lut)) {}
+  FORCE_INLINE Vec LookupSavedMask(Vec bytes, S::Mask active) const {
+    auto shifted = S::add_epi8(bytes, S::set1_epi8(16));
+    S::Mask is_short =
+        _mm512_cmplt_epu8_mask(shifted, S::set1_epi8(32)) & active;
+    return _mm512_maskz_permutexvar_epi8(is_short, shifted, short_saved);
+  }
+  FORCE_INLINE Vec LookupSavedFull(Vec bytes) const {
+    auto shifted = S::add_epi8(bytes, S::set1_epi8(16));
+    S::Mask is_short = _mm512_cmplt_epu8_mask(shifted, S::set1_epi8(32));
+    return _mm512_maskz_permutexvar_epi8(is_short, shifted, short_saved);
+  }
 #else
   Vec first16_saved, last16_saved_rev;
   explicit FORCE_INLINE CostLuts(const HuffmanTable &table)
@@ -1431,97 +1442,34 @@ struct CostLuts {
             _mm_load_si128((const __m128i *)table.first16_saved_nbits))),
         last16_saved_rev(S::bcast128(
             _mm_load_si128((const __m128i *)table.last16_saved_nbits_rev))) {}
+  FORCE_INLINE Vec LookupSavedFull(Vec bytes) const {
+    auto idx_lo = S::adds_epu8(bytes, S::set1_epi8(0x70));
+    auto idx_hi =
+        S::adds_epu8(S::bit_xor(bytes, S::set1_epi8(-1)), S::set1_epi8(0x70));
+    return S::bit_or(S::shuffle_epi8(first16_saved, idx_lo),
+                     S::shuffle_epi8(last16_saved_rev, idx_hi));
+  }
+#if FPNGE_AVX512
+  FORCE_INLINE Vec LookupSavedMask(Vec bytes, S::Mask active) const {
+    auto idx_lo = S::adds_epu8(bytes, S::set1_epi8(0x70));
+    auto idx_hi =
+        S::adds_epu8(S::bit_xor(bytes, S::set1_epi8(-1)), S::set1_epi8(0x70));
+    return S::bit_or(S::maskz_shuffle_epi8(active, first16_saved, idx_lo),
+                     S::maskz_shuffle_epi8(active, last16_saved_rev, idx_hi));
+  }
+#else
+  FORCE_INLINE Vec LookupSavedPartial(Vec bytes, size_t len) const {
+    auto maskv = S::loadu(kMaskVec - len);
+    auto idx_lo = S::bit_or(S::adds_epu8(bytes, S::set1_epi8(0x70)), maskv);
+    auto idx_hi = S::bit_or(
+        S::adds_epu8(S::bit_xor(bytes, S::set1_epi8(-1)), S::set1_epi8(0x70)),
+        maskv);
+    return S::bit_or(S::shuffle_epi8(first16_saved, idx_lo),
+                     S::shuffle_epi8(last16_saved_rev, idx_hi));
+  }
+#endif
 #endif
 };
-
-template <bool is_partial>
-static FORCE_INLINE void AddSavedCost(Vec bytes, size_t bytes_in_vec,
-                                      const CostLuts &luts, Vec &saved_direct,
-                                      size_t &non_rle_bytes) {
-  using S = DefaultSimd;
-#if FPNGE_AVX512VBMI
-  auto shifted = S::add_epi8(bytes, S::set1_epi8(16));
-  __mmask64 is_short = _mm512_cmplt_epu8_mask(shifted, S::set1_epi8(32));
-  if (is_partial) {
-    assert(bytes_in_vec >= 1 && bytes_in_vec <= S::kWidth);
-    is_short &= S::active_mask(bytes_in_vec);
-  }
-  auto saved =
-      _mm512_maskz_permutexvar_epi8(is_short, shifted, luts.short_saved);
-#else
-  auto idx_lo = S::adds_epu8(bytes, S::set1_epi8(0x70));
-  auto idx_hi =
-      S::adds_epu8(S::bit_xor(bytes, S::set1_epi8(-1)), S::set1_epi8(0x70));
-#if FPNGE_AVX512
-  Vec saved;
-  if (is_partial) {
-    assert(bytes_in_vec >= 1 && bytes_in_vec <= S::kWidth);
-    S::Mask active = S::active_mask(bytes_in_vec);
-    saved =
-        S::bit_or(S::maskz_shuffle_epi8(active, luts.first16_saved, idx_lo),
-                  S::maskz_shuffle_epi8(active, luts.last16_saved_rev, idx_hi));
-  } else {
-    saved = S::bit_or(S::shuffle_epi8(luts.first16_saved, idx_lo),
-                      S::shuffle_epi8(luts.last16_saved_rev, idx_hi));
-  }
-#else
-  if (is_partial) {
-    Vec maskv = S::loadu(kMaskVec - bytes_in_vec);
-    idx_lo = S::bit_or(idx_lo, maskv);
-    idx_hi = S::bit_or(idx_hi, maskv);
-  }
-  auto saved = S::bit_or(S::shuffle_epi8(luts.first16_saved, idx_lo),
-                         S::shuffle_epi8(luts.last16_saved_rev, idx_hi));
-#endif
-#endif
-  saved_direct = S::add_epi32(saved_direct, S::sad_epu8(saved, S::setzero()));
-  non_rle_bytes += is_partial ? bytes_in_vec : S::kWidth;
-}
-
-template <size_t pred, bool store_pred>
-static void
-TryPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
-             const unsigned char *top_buf, size_t bpp,
-             unsigned char *predicted_data, const HuffmanTable &table,
-             size_t &best_cost, uint8_t &predictor) {
-  using S = DefaultSimd;
-  size_t cost_rle = 0;
-  size_t non_rle_bytes = 0;
-  Vec saved_direct = S::setzero();
-  const CostLuts luts(table);
-  auto cost_full_cb = [&](const Vec bytes) FORCE_INLINE_LAMBDA {
-    AddSavedCost<false>(bytes, S::kWidth, luts, saved_direct, non_rle_bytes);
-  };
-  auto cost_partial_cb = [&](const Vec bytes,
-                             const size_t bytes_in_vec) FORCE_INLINE_LAMBDA {
-    AddSavedCost<true>(bytes, bytes_in_vec, luts, saved_direct, non_rle_bytes);
-  };
-  auto rle_cost_cb = [&](size_t run) FORCE_INLINE_LAMBDA {
-    cost_rle += table.first16_nbits[0];
-    ForAllRLESymbols(run, [&](size_t len, size_t count) {
-      cost_rle += (table.dist_nbits + table.lz77_length_nbits[len]) * count;
-    });
-  };
-  if (store_pred) {
-    ProcessRow<pred>(
-        bytes_per_line, current_row_buf, top_buf, bpp, cost_full_cb,
-        cost_partial_cb,
-        [=](const Vec pdata, size_t, size_t i, bool) {
-          S::store(predicted_data + i, pdata);
-        },
-        rle_cost_cb);
-  } else {
-    ProcessRow<pred>(
-        bytes_per_line, current_row_buf, top_buf, bpp, cost_full_cb,
-        cost_partial_cb, [](const Vec, size_t, size_t, bool) {}, rle_cost_cb);
-  }
-  size_t cost = cost_rle + non_rle_bytes * HuffmanTable::kMidNBits -
-                hadd<true>(saved_direct);
-  if (cost < best_cost) {
-    best_cost = cost;
-    predictor = pred;
-  }
-}
 
 template <size_t W = kSimdWidth>
 static FORCE_INLINE void
@@ -1840,21 +1788,187 @@ static uint8_t SelectPredictor(size_t bytes_per_line,
     return predictor;
   }
 
+  // Fused single-pass 4-predictor exact evaluation with 16-byte aligned RLE
+  // and 16-vector uint8_t batching (max saved <= 11 -> 16 * 11 = 176 <= 255).
   assert(options->predictor == FPNGE_PREDICTOR_BEST);
-  uint8_t predictor = 4;
-  size_t best_cost = ~size_t{0};
-  TryPredictor<1, /*store_pred=*/false>(bytes_per_line, current_row_buf,
-                                        top_buf, bpp, nullptr, table, best_cost,
-                                        predictor);
-  TryPredictor<2, /*store_pred=*/false>(bytes_per_line, current_row_buf,
-                                        top_buf, bpp, nullptr, table, best_cost,
-                                        predictor);
-  TryPredictor<3, /*store_pred=*/false>(bytes_per_line, current_row_buf,
-                                        top_buf, bpp, nullptr, table, best_cost,
-                                        predictor);
-  TryPredictor<4, /*store_pred=*/true>(bytes_per_line, current_row_buf, top_buf,
-                                       bpp, paeth_data, table, best_cost,
-                                       predictor);
+  const CostLuts luts(table);
+  using LaneMask = typename S::LaneMask;
+  constexpr LaneMask kLaneLo = S::kLaneLo;
+  constexpr LaneMask kLaneHi = kLaneLo << 15;
+
+  struct PredState {
+    Vec saved;
+    size_t run;
+    size_t rle;
+    size_t nrle;
+  };
+  PredState st[4];
+  for (auto &ps : st) {
+    ps = {vzero, 0, 0, 0};
+  }
+
+  auto flush_rle = [&](size_t run, size_t &cost_rle) FORCE_INLINE_LAMBDA {
+    cost_rle += table.first16_nbits[0];
+    ForAllRLESymbols(run, [&](size_t len, size_t count) {
+      cost_rle += (table.dist_nbits + table.lz77_length_nbits[len]) * count;
+    });
+  };
+
+  auto eval_full_vec = [&](Vec bytes, Vec &acc,
+                           PredState &ps) FORCE_INLINE_LAMBDA {
+    LaneMask nz = S::nonzero_mask(bytes);
+    if (nz == 0) {
+      ps.run += S::kWidth;
+      return;
+    } else if ((((nz - kLaneLo) & ~nz) & kLaneHi) != 0) {
+#if FPNGE_AVX512
+      typename S::Mask active = 0;
+      for (size_t lane = 0; lane < 4; ++lane) {
+        if (uint16_t(nz >> (lane * 16)) == 0) {
+          ps.run += 16;
+        } else {
+          if (ps.run != 0) {
+            flush_rle(ps.run, ps.rle);
+            ps.run = 0;
+          }
+          active |= (typename S::Mask(0xFFFFu) << (lane * 16));
+          ps.nrle += 16;
+        }
+      }
+      acc = S::add_epi8(acc, luts.LookupSavedMask(bytes, active));
+#elif FPNGE_AVX2
+      if ((nz & 0xFFFFu) == 0) {
+        flush_rle(ps.run + 16, ps.rle);
+        ps.run = 0;
+        acc = S::add_epi8(
+            acc, luts.LookupSavedPartial(
+                     S::zext128(_mm256_extracti128_si256(bytes, 1)), 16));
+        ps.nrle += 16;
+      } else {
+        if (ps.run != 0) {
+          flush_rle(ps.run, ps.rle);
+        }
+        acc = S::add_epi8(acc, luts.LookupSavedPartial(bytes, 16));
+        ps.nrle += 16;
+        ps.run = 16;
+      }
+#endif
+      return;
+    }
+    if (ps.run != 0) {
+      flush_rle(ps.run, ps.rle);
+      ps.run = 0;
+    }
+    acc = S::add_epi8(acc, luts.LookupSavedFull(bytes));
+    ps.nrle += S::kWidth;
+  };
+
+  auto eval_tail_vec = [&](Vec bytes, size_t bytes_rem,
+                           PredState &ps) FORCE_INLINE_LAMBDA {
+    LaneMask nz = S::nonzero_mask(bytes);
+#if FPNGE_AVX512
+    typename S::Mask active = 0;
+    for (size_t off = 0; off < bytes_rem; off += 16) {
+      size_t len = std::min<size_t>(16, bytes_rem - off);
+      uint32_t mask = (1u << len) - 1;
+      if ((static_cast<uint32_t>(nz >> off) & mask) == 0 && ps.run + len >= 16) {
+        ps.run += len;
+      } else {
+        if (ps.run != 0) {
+          flush_rle(ps.run, ps.rle);
+          ps.run = 0;
+        }
+        active |= (typename S::Mask(mask) << off);
+        ps.nrle += len;
+      }
+    }
+    if (active) {
+      ps.saved = S::add_epi32(
+          ps.saved, S::sad_epu8(luts.LookupSavedMask(bytes, active), vzero));
+    }
+#else
+    Vec acc = vzero;
+    for (size_t off = 0; off < bytes_rem; off += 16) {
+      size_t len = std::min<size_t>(16, bytes_rem - off);
+      uint32_t mask = (1u << len) - 1;
+      if ((static_cast<uint32_t>(nz >> off) & mask) == 0 && ps.run + len >= 16) {
+        ps.run += len;
+      } else {
+        if (ps.run != 0) {
+          flush_rle(ps.run, ps.rle);
+          ps.run = 0;
+        }
+        acc = S::add_epi8(
+            acc, luts.LookupSavedPartial(
+                     S::zext128(S::extract128(bytes, off / 16)), len));
+        ps.nrle += len;
+      }
+    }
+    ps.saved = S::add_epi32(ps.saved, S::sad_epu8(acc, vzero));
+#endif
+  };
+
+  Vec p[4];
+  size_t i = 0;
+  if (S::kWidth <= bytes_per_line) {
+    Vec acc[4] = {vzero, vzero, vzero, vzero};
+    auto cur = S::loadu(current_row_buf);
+    auto top = S::loadu(top_buf);
+    PredictAll4(cur, top, ShiftLeftBytes(cur, bpp), ShiftLeftBytes(top, bpp), p);
+    S::store(paeth_data, p[3]);
+    for (int k = 0; k < 4; ++k) {
+      eval_full_vec(p[k], acc[k], st[k]);
+      st[k].saved = S::add_epi32(st[k].saved, S::sad_epu8(acc[k], vzero));
+    }
+    i = S::kWidth;
+  }
+
+  const size_t full_end_best = bytes_per_line & ~(S::kWidth - 1);
+  while (i < full_end_best) {
+    Vec acc[4] = {vzero, vzero, vzero, vzero};
+    size_t blk_end = std::min(full_end_best, i + 16 * S::kWidth);
+    for (; i < blk_end; i += S::kWidth) {
+      ptrdiff_t loff = static_cast<ptrdiff_t>(i) - static_cast<ptrdiff_t>(bpp);
+      auto cur = S::loadu(current_row_buf + i);
+      auto top = S::loadu(top_buf + i);
+      auto left = S::loadu(current_row_buf + loff);
+      auto tl = S::loadu(top_buf + loff);
+      PredictAll4(cur, top, left, tl, p);
+      S::store(paeth_data + i, p[3]);
+      for (int k = 0; k < 4; ++k) {
+        eval_full_vec(p[k], acc[k], st[k]);
+      }
+    }
+    for (int k = 0; k < 4; ++k) {
+      st[k].saved = S::add_epi32(st[k].saved, S::sad_epu8(acc[k], vzero));
+    }
+  }
+
+  size_t bytes_rem = bytes_per_line - i;
+  if (bytes_rem) {
+    PredictTailAll4(current_row_buf, top_buf, bpp, bytes_per_line, i, p);
+    S::store(paeth_data + i, p[3]);
+    for (int k = 0; k < 4; ++k) {
+      eval_tail_vec(p[k], bytes_rem, st[k]);
+    }
+  }
+  for (int k = 0; k < 4; ++k) {
+    if (st[k].run) {
+      flush_rle(st[k].run, st[k].rle);
+    }
+  }
+
+  uint8_t predictor = 1;
+  size_t best_cost =
+      st[0].rle + st[0].nrle * HuffmanTable::kMidNBits - hadd<true>(st[0].saved);
+  for (uint8_t k = 1; k < 4; ++k) {
+    size_t c = st[k].rle + st[k].nrle * HuffmanTable::kMidNBits -
+               hadd<true>(st[k].saved);
+    if (c < best_cost) {
+      best_cost = c;
+      predictor = k + 1;
+    }
+  }
   return predictor;
 }
 
