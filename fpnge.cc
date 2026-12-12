@@ -1717,106 +1717,126 @@ static FORCE_INLINE void WriteBitsShort(typename Simd<W>::Vec nbits,
   }
 }
 
-static FORCE_INLINE void AddApproxCost(Vec &total, Vec pdata, Vec bit_costs) {
+static FORCE_INLINE Vec ApproxCostVec(Vec pdata, Vec bit_costs) {
   using S = DefaultSimd;
-  auto approx_sym = S::min_epu8(S::abs_epi8(pdata), S::set1_epi8(15));
-  auto cost = S::shuffle_epi8(bit_costs, approx_sym);
-  total = S::add_epi64(total, S::sad_epu8(cost, S::setzero()));
+  return S::shuffle_epi8(bit_costs,
+                         S::min_epu8(S::abs_epi8(pdata), S::set1_epi8(15)));
 }
 static FORCE_INLINE void AddApproxCost(Vec &total, Vec pdata, Vec bit_costs,
                                        Vec maskv) {
   using S = DefaultSimd;
-  auto approx_sym = S::min_epu8(S::abs_epi8(pdata), S::set1_epi8(15));
-  auto cost = S::shuffle_epi8(bit_costs, approx_sym);
+  auto cost = ApproxCostVec(pdata, bit_costs);
   auto cost_mask = S::bit_and(maskv, cost);
   total = S::add_epi64(total, S::sad_epu8(cost, cost_mask));
 }
 
-static uint8_t
-SelectPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
-                const unsigned char *top_buf, size_t bpp,
-                unsigned char *paeth_data, const HuffmanTable &table,
-                const struct FPNGEOptions *options) {
+static FORCE_INLINE void PredictAll4(Vec cur, Vec top, Vec left, Vec tl,
+                                     Vec p[4]) {
+  p[0] = PredictVecRaw<1>(cur, top, left, tl);
+  p[1] = PredictVecRaw<2>(cur, top, left, tl);
+  p[2] = PredictVecRaw<3>(cur, top, left, tl);
+  p[3] = PredictVecRaw<4>(cur, top, left, tl);
+}
+
+static FORCE_INLINE void PredictTailAll4(const unsigned char *cur_row,
+                                         const unsigned char *top_row,
+                                         size_t bpp, size_t bytes_per_line,
+                                         size_t i, Vec p[4]) {
+  using S = DefaultSimd;
+  bool shift_tail = bytes_per_line >= S::kWidth + bpp;
+  size_t off = shift_tail ? (bytes_per_line - S::kWidth) : i;
+  Vec cur = S::loadu(cur_row + off);
+  Vec top = S::loadu(top_row + off);
+  Vec left, tl;
+  if (!shift_tail && off == 0) {
+    left = ShiftLeftBytes(cur, bpp);
+    tl = ShiftLeftBytes(top, bpp);
+  } else {
+    ptrdiff_t loff = static_cast<ptrdiff_t>(off) - static_cast<ptrdiff_t>(bpp);
+    left = S::loadu(cur_row + loff);
+    tl = S::loadu(top_row + loff);
+  }
+  PredictAll4(cur, top, left, tl, p);
+  if (shift_tail) {
+    size_t shift = S::kWidth - (bytes_per_line - i);
+    for (int k = 0; k < 4; ++k) {
+      p[k] = ShiftRightBytes(p[k], shift);
+    }
+  }
+}
+
+static uint8_t SelectPredictor(size_t bytes_per_line,
+                               const unsigned char *__restrict current_row_buf,
+                               const unsigned char *__restrict top_buf,
+                               size_t bpp, unsigned char *__restrict paeth_data,
+                               const HuffmanTable &table,
+                               const struct FPNGEOptions *options) {
   using S = DefaultSimd;
   if (options->predictor <= 4) {
     return options->predictor;
   }
+  const auto vzero = S::setzero();
   if (options->predictor == FPNGE_PREDICTOR_APPROX) {
-    auto bit_costs =
-        S::bcast128(_mm_load_si128((__m128i *)(table.approx_nbits)));
+    const auto bit_costs =
+        S::bcast128(_mm_load_si128((const __m128i *)(table.approx_nbits)));
     size_t i = 0;
-    auto cost1 = S::setzero();
-    auto cost2 = S::setzero();
-    auto cost3 = S::setzero();
-    auto cost4 = S::setzero();
-    Vec pdata;
+    Vec cost[4] = {vzero, vzero, vzero, vzero};
+    Vec p[4];
 
     if (S::kWidth <= bytes_per_line) {
-      pdata = PredictVec<1, true>(current_row_buf, top_buf, bpp, 0);
-      AddApproxCost(cost1, pdata, bit_costs);
-
-      pdata = PredictVec<2, true>(current_row_buf, top_buf, bpp, 0);
-      AddApproxCost(cost2, pdata, bit_costs);
-
-      pdata = PredictVec<3, true>(current_row_buf, top_buf, bpp, 0);
-      AddApproxCost(cost3, pdata, bit_costs);
-
-      pdata = PredictVec<4, true>(current_row_buf, top_buf, bpp, 0);
-      AddApproxCost(cost4, pdata, bit_costs);
-      S::store(paeth_data, pdata);
+      auto cur = S::loadu(current_row_buf);
+      auto top = S::loadu(top_buf);
+      PredictAll4(cur, top, ShiftLeftBytes(cur, bpp), ShiftLeftBytes(top, bpp),
+                  p);
+      for (int k = 0; k < 4; ++k) {
+        cost[k] = S::sad_epu8(ApproxCostVec(p[k], bit_costs), vzero);
+      }
+      S::store(paeth_data, p[3]);
       i = S::kWidth;
     }
 
-    for (; i + S::kWidth <= bytes_per_line; i += S::kWidth) {
-      pdata = PredictVec<1>(current_row_buf, top_buf, bpp, i);
-      AddApproxCost(cost1, pdata, bit_costs);
-
-      pdata = PredictVec<2>(current_row_buf, top_buf, bpp, i);
-      AddApproxCost(cost2, pdata, bit_costs);
-
-      pdata = PredictVec<3>(current_row_buf, top_buf, bpp, i);
-      AddApproxCost(cost3, pdata, bit_costs);
-
-      pdata = PredictVec<4>(current_row_buf, top_buf, bpp, i);
-      AddApproxCost(cost4, pdata, bit_costs);
-      S::store(paeth_data + i, pdata);
+    // Batch 16 vectors in uint8_t accumulators (16 * 12 = 192 <= 255).
+    const size_t full_end = bytes_per_line & ~(S::kWidth - 1);
+    while (i < full_end) {
+      Vec acc[4] = {vzero, vzero, vzero, vzero};
+      size_t blk_end = std::min(full_end, i + 16 * S::kWidth);
+      for (; i < blk_end; i += S::kWidth) {
+        ptrdiff_t loff =
+            static_cast<ptrdiff_t>(i) - static_cast<ptrdiff_t>(bpp);
+        auto cur = S::loadu(current_row_buf + i);
+        auto top = S::loadu(top_buf + i);
+        auto left = S::loadu(current_row_buf + loff);
+        auto tl = S::loadu(top_buf + loff);
+        PredictAll4(cur, top, left, tl, p);
+        for (int k = 0; k < 4; ++k) {
+          acc[k] = S::add_epi8(acc[k], ApproxCostVec(p[k], bit_costs));
+        }
+        S::store(paeth_data + i, p[3]);
+      }
+      for (int k = 0; k < 4; ++k) {
+        cost[k] = S::add_epi64(cost[k], S::sad_epu8(acc[k], vzero));
+      }
     }
 
-    size_t bytes_remaining =
-        bytes_per_line ^ i; // equivalent to `bytes_per_line - i`
+    size_t bytes_remaining = bytes_per_line - i;
     if (bytes_remaining) {
       auto maskv = S::loadu(kMaskVec - bytes_remaining);
-
-      pdata =
-          PredictTailVec<1>(current_row_buf, top_buf, bpp, bytes_per_line, i);
-      AddApproxCost(cost1, pdata, bit_costs, maskv);
-
-      pdata =
-          PredictTailVec<2>(current_row_buf, top_buf, bpp, bytes_per_line, i);
-      AddApproxCost(cost2, pdata, bit_costs, maskv);
-
-      pdata =
-          PredictTailVec<3>(current_row_buf, top_buf, bpp, bytes_per_line, i);
-      AddApproxCost(cost3, pdata, bit_costs, maskv);
-
-      pdata =
-          PredictTailVec<4>(current_row_buf, top_buf, bpp, bytes_per_line, i);
-      AddApproxCost(cost4, pdata, bit_costs, maskv);
-      S::store(paeth_data + i, pdata);
+      PredictTailAll4(current_row_buf, top_buf, bpp, bytes_per_line, i, p);
+      for (int k = 0; k < 4; ++k) {
+        AddApproxCost(cost[k], p[k], bit_costs, maskv);
+      }
+      S::store(paeth_data + i, p[3]);
     }
 
     uint8_t predictor = 1;
-    size_t best_cost = hadd<true>(cost1);
-    auto test_cost = [&](Vec costv, uint8_t pred) {
-      size_t cost = hadd<true>(costv);
-      if (cost < best_cost) {
-        best_cost = cost;
-        predictor = pred;
+    size_t best_cost = hadd<true>(cost[0]);
+    for (uint8_t k = 1; k < 4; ++k) {
+      size_t c = hadd<true>(cost[k]);
+      if (c < best_cost) {
+        best_cost = c;
+        predictor = k + 1;
       }
-    };
-    test_cost(cost2, 2);
-    test_cost(cost3, 3);
-    test_cost(cost4, 4);
+    }
     return predictor;
   }
 
