@@ -776,11 +776,13 @@ struct HuffmanTable {
     dist_nbits = 1;
 
     approx_nbits[0] =
-        nbits[0] - 1; // subtract 1 as a fudge for catering for RLE
+        (nbits[0] <= 2)
+            ? static_cast<uint8_t>(std::max<int>(1, 2 * nbits[0] - 2))
+            : static_cast<uint8_t>(2 * nbits[0]);
     for (size_t i = 1; i < 15; i++) {
-      approx_nbits[i] = (nbits[i] + nbits[256 - i] + 1) / 2;
+      approx_nbits[i] = nbits[i] + nbits[256 - i];
     }
-    approx_nbits[15] = mid_nbits;
+    approx_nbits[15] = static_cast<uint8_t>(2 * mid_nbits);
   }
 
   void FillBits() {
@@ -1791,11 +1793,11 @@ static uint8_t SelectPredictor(size_t bytes_per_line,
       i = S::kWidth;
     }
 
-    // Batch 16 vectors in uint8_t accumulators (16 * 12 = 192 <= 255).
+    // Batch 8 vectors in uint8_t accumulators (8 * 28 = 224 <= 255).
     const size_t full_end = bytes_per_line & ~(S::kWidth - 1);
     while (i < full_end) {
       Vec acc[4] = {vzero, vzero, vzero, vzero};
-      size_t blk_end = std::min(full_end, i + 16 * S::kWidth);
+      size_t blk_end = std::min(full_end, i + 8 * S::kWidth);
       for (; i < blk_end; i += S::kWidth) {
         ptrdiff_t loff =
             static_cast<ptrdiff_t>(i) - static_cast<ptrdiff_t>(bpp);
