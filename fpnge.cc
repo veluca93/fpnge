@@ -1836,6 +1836,73 @@ static FORCE_INLINE void PredictTailAll4(const unsigned char *cur_row,
   }
 }
 
+static uint8_t SelectPredictorApprox(
+    size_t bytes_per_line, const unsigned char *__restrict current_row_buf,
+    const unsigned char *__restrict top_buf, size_t bpp,
+    unsigned char *__restrict paeth_data, const uint8_t approx_nbits[16]) {
+  using S = DefaultSimd;
+  const auto vzero = S::setzero();
+  const auto bit_costs =
+      S::bcast128(_mm_load_si128((const __m128i *)(approx_nbits)));
+  size_t i = 0;
+  Vec cost[4] = {vzero, vzero, vzero, vzero};
+  Vec p[4];
+
+  if (S::kWidth <= bytes_per_line) {
+    auto cur = S::loadu(current_row_buf);
+    auto top = S::loadu(top_buf);
+    PredictAll4(cur, top, ShiftLeftBytes(cur, bpp), ShiftLeftBytes(top, bpp), p);
+    for (int k = 0; k < 4; ++k) {
+      cost[k] = S::sad_epu8(ApproxCostVec(p[k], bit_costs), vzero);
+    }
+    S::store(paeth_data, p[3]);
+    i = S::kWidth;
+  }
+
+  // Batch 8 vectors in uint8_t accumulators (8 * 28 = 224 <= 255).
+  const size_t full_end = bytes_per_line & ~(S::kWidth - 1);
+  while (i < full_end) {
+    Vec acc[4] = {vzero, vzero, vzero, vzero};
+    size_t blk_end = std::min(full_end, i + 8 * S::kWidth);
+    for (; i < blk_end; i += S::kWidth) {
+      ptrdiff_t loff = static_cast<ptrdiff_t>(i) - static_cast<ptrdiff_t>(bpp);
+      auto cur = S::loadu(current_row_buf + i);
+      auto top = S::loadu(top_buf + i);
+      auto left = S::loadu(current_row_buf + loff);
+      auto tl = S::loadu(top_buf + loff);
+      PredictAll4(cur, top, left, tl, p);
+      for (int k = 0; k < 4; ++k) {
+        acc[k] = S::add_epi8(acc[k], ApproxCostVec(p[k], bit_costs));
+      }
+      S::store(paeth_data + i, p[3]);
+    }
+    for (int k = 0; k < 4; ++k) {
+      cost[k] = S::add_epi64(cost[k], S::sad_epu8(acc[k], vzero));
+    }
+  }
+
+  size_t bytes_remaining = bytes_per_line - i;
+  if (bytes_remaining) {
+    auto maskv = S::loadu(kMaskVec - bytes_remaining);
+    PredictTailAll4(current_row_buf, top_buf, bpp, bytes_per_line, i, p);
+    for (int k = 0; k < 4; ++k) {
+      AddApproxCost(cost[k], p[k], bit_costs, maskv);
+    }
+    S::store(paeth_data + i, p[3]);
+  }
+
+  uint8_t predictor = 1;
+  size_t best_cost = hadd<true>(cost[0]);
+  for (uint8_t k = 1; k < 4; ++k) {
+    size_t c = hadd<true>(cost[k]);
+    if (c < best_cost) {
+      best_cost = c;
+      predictor = k + 1;
+    }
+  }
+  return predictor;
+}
+
 static uint8_t SelectPredictor(size_t bytes_per_line,
                                const unsigned char *__restrict current_row_buf,
                                const unsigned char *__restrict top_buf,
@@ -1848,67 +1915,8 @@ static uint8_t SelectPredictor(size_t bytes_per_line,
   }
   const auto vzero = S::setzero();
   if (options->predictor == FPNGE_PREDICTOR_APPROX) {
-    const auto bit_costs =
-        S::bcast128(_mm_load_si128((const __m128i *)(table.approx_nbits)));
-    size_t i = 0;
-    Vec cost[4] = {vzero, vzero, vzero, vzero};
-    Vec p[4];
-
-    if (S::kWidth <= bytes_per_line) {
-      auto cur = S::loadu(current_row_buf);
-      auto top = S::loadu(top_buf);
-      PredictAll4(cur, top, ShiftLeftBytes(cur, bpp), ShiftLeftBytes(top, bpp),
-                  p);
-      for (int k = 0; k < 4; ++k) {
-        cost[k] = S::sad_epu8(ApproxCostVec(p[k], bit_costs), vzero);
-      }
-      S::store(paeth_data, p[3]);
-      i = S::kWidth;
-    }
-
-    // Batch 8 vectors in uint8_t accumulators (8 * 28 = 224 <= 255).
-    const size_t full_end = bytes_per_line & ~(S::kWidth - 1);
-    while (i < full_end) {
-      Vec acc[4] = {vzero, vzero, vzero, vzero};
-      size_t blk_end = std::min(full_end, i + 8 * S::kWidth);
-      for (; i < blk_end; i += S::kWidth) {
-        ptrdiff_t loff =
-            static_cast<ptrdiff_t>(i) - static_cast<ptrdiff_t>(bpp);
-        auto cur = S::loadu(current_row_buf + i);
-        auto top = S::loadu(top_buf + i);
-        auto left = S::loadu(current_row_buf + loff);
-        auto tl = S::loadu(top_buf + loff);
-        PredictAll4(cur, top, left, tl, p);
-        for (int k = 0; k < 4; ++k) {
-          acc[k] = S::add_epi8(acc[k], ApproxCostVec(p[k], bit_costs));
-        }
-        S::store(paeth_data + i, p[3]);
-      }
-      for (int k = 0; k < 4; ++k) {
-        cost[k] = S::add_epi64(cost[k], S::sad_epu8(acc[k], vzero));
-      }
-    }
-
-    size_t bytes_remaining = bytes_per_line - i;
-    if (bytes_remaining) {
-      auto maskv = S::loadu(kMaskVec - bytes_remaining);
-      PredictTailAll4(current_row_buf, top_buf, bpp, bytes_per_line, i, p);
-      for (int k = 0; k < 4; ++k) {
-        AddApproxCost(cost[k], p[k], bit_costs, maskv);
-      }
-      S::store(paeth_data + i, p[3]);
-    }
-
-    uint8_t predictor = 1;
-    size_t best_cost = hadd<true>(cost[0]);
-    for (uint8_t k = 1; k < 4; ++k) {
-      size_t c = hadd<true>(cost[k]);
-      if (c < best_cost) {
-        best_cost = c;
-        predictor = k + 1;
-      }
-    }
-    return predictor;
+    return SelectPredictorApprox(bytes_per_line, current_row_buf, top_buf, bpp,
+                                 paeth_data, table.approx_nbits);
   }
 
   // Fused single-pass 4-predictor exact evaluation with 16-byte aligned RLE
