@@ -21,6 +21,10 @@ run_default() {
   ./build/fpnge "$@"
 }
 
+run_best() {
+  ./build/fpnge -5 "$@"
+}
+
 run_approxpred() {
   ./build/fpnge -3 "$@"
 }
@@ -60,7 +64,7 @@ run_testcase() {
 for BUILD in default
 do
   "prepare_$BUILD"
-  for SETTING in default approxpred fast superfast stored
+  for SETTING in best default approxpred fast superfast stored
   do
     for FILE in testdata/terminal.png $(find jxl_testdata -name '*.png')
     do

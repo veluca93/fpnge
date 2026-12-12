@@ -86,10 +86,12 @@ static inline void FPNGEFillOptions(struct FPNGEOptions *options, int level,
     break;
   case 5:
     options->huffman_sample = 23;
-    options->predictor = FPNGE_PREDICTOR_BEST;
+    options->predictor = FPNGE_PREDICTOR_APPROX;
+    options->full_huffman = 1;
     break;
   default:
-    options->predictor = FPNGE_PREDICTOR_BEST;
+    options->predictor = FPNGE_PREDICTOR_APPROX;
+    options->full_huffman = 1;
     break;
   }
 }
