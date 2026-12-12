@@ -55,6 +55,7 @@ struct FPNGEOptions {
   char cicp_colorspace; // FPNGECicpColorspace
   char channel_order;   // FPNGEColorChannelOrder
   char byte_order;      // FPNGEByteOrder (for 16-bit input)
+  char full_huffman;    // 0 = fast SIMD Huffman, 1 = full-256 Huffman
   int num_additional_chunks;
   const struct FPNGEAdditionalChunk *additional_chunks;
 };
@@ -69,6 +70,7 @@ static inline void FPNGEFillOptions(struct FPNGEOptions *options, int level,
   options->additional_chunks = NULL;
   options->channel_order = FPNGE_ORDER_RGB;
   options->byte_order = FPNGE_ENDIAN_BIG;
+  options->full_huffman = 0;
   switch (level) {
   case 0:
     options->predictor = FPNGE_PREDICTOR_STORED;
@@ -116,10 +118,10 @@ static inline size_t FPNGEOutputAllocSize(size_t bytes_per_channel,
   }
   size_t max_sz = ~(size_t)0;
   size_t bpp = bytes_per_channel * num_channels;
-  if (width > (max_sz - 1) / (2 * bpp)) {
+  if (width > (max_sz - 2) / (2 * bpp)) {
     return 0;
   }
-  size_t row_bound = 2 * bpp * width + 1;
+  size_t row_bound = 2 * bpp * width + 2;
   if (height > (max_sz - 2048) / row_bound) {
     return 0;
   }

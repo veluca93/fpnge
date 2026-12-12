@@ -149,6 +149,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   const size_t size_mode = (flags >> 13) & 15u;
   const int huffman_sample = static_cast<int>((flags >> 17) & 127u);
   const uint8_t fill_byte = static_cast<uint8_t>((flags >> 24) & 0xFFu);
+  const bool full_huffman = fdp.ConsumeBool();
   const FPNGEByteOrder byte_order = static_cast<FPNGEByteOrder>(
       fdp.ConsumeIntegralInRange<int>(FPNGE_ENDIAN_BIG, FPNGE_ENDIAN_NATIVE));
 
@@ -187,6 +188,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     options.huffman_sample = static_cast<char>(huffman_sample);
     options.channel_order = static_cast<char>(channel_order);
     options.byte_order = static_cast<char>(byte_order);
+    options.full_huffman = full_huffman ? 1 : 0;
 
     if (cicp_colorspace == FPNGE_CICP_PQ) {
       expected_ancillary.push_back(
@@ -282,6 +284,15 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (undersized != 0) {
       FAIL("FPNGEEncode accepted undersized output_size=%zu < alloc_size=%zu",
            alloc_size - 1, alloc_size);
+    }
+  }
+  if (!use_default_options) {
+    FPNGEOptions bad_fh = options;
+    bad_fh.full_huffman = 2;
+    if (FPNGEEncode(bytes_per_channel, num_channels, raw_pixels.data(), width,
+                    row_stride, height, output.data(), output.size(),
+                    &bad_fh) != 0) {
+      FAIL("FPNGEEncode accepted invalid full_huffman value 2");
     }
   }
   if (FPNGEEncode(bytes_per_channel, num_channels, raw_pixels.data(), 0,
