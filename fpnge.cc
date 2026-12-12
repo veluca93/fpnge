@@ -596,6 +596,41 @@ static uint16_t BitReverse(size_t nbits, uint16_t bits) {
   return rev16 >> (16 - nbits);
 }
 
+static constexpr uint64_t kBaselineData[286] = {
+    113, 54, 28, 18, 12, 9, 7, 6, 5, 4, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 1,
+    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1,   1,  1,  1,  1,  1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 4, 5, 6, 7, 9,
+    12,  18, 29, 54, 1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1,
+};
+
+static void ComputeCanonicalCode(const uint8_t *nbits, uint16_t *bits,
+                                 size_t n = 286) {
+  uint16_t code_length_counts[16] = {};
+  for (size_t i = 0; i < n; i++) {
+    code_length_counts[nbits[i]]++;
+  }
+  code_length_counts[0] = 0;
+  uint16_t next_code[16] = {};
+  uint16_t code = 0;
+  for (size_t i = 1; i < 16; i++) {
+    code = static_cast<uint16_t>((code + code_length_counts[i - 1]) << 1);
+    next_code[i] = code;
+  }
+  for (size_t i = 0; i < n; i++) {
+    bits[i] = nbits[i] ? BitReverse(nbits[i], next_code[nbits[i]]++) : 0;
+  }
+}
+
 struct HuffmanTable {
   uint8_t nbits[286];
   uint16_t end_bits;
@@ -724,23 +759,6 @@ struct HuffmanTable {
   }
 
   void ComputeNBits(const uint64_t *collected_data) {
-    constexpr uint64_t kBaselineData[286] = {
-        113, 54, 28, 18, 12, 9, 7, 6, 5, 4, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 1,
-        1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-        1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-        1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-        1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-        1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-        1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-        1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-        1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-        1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-        1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-        1,   1,  1,  1,  1,  1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 4, 5, 6, 7, 9,
-        12,  18, 29, 54, 1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-        1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1,
-    };
-
     uint64_t data[286];
 
     for (size_t i = 0; i < 286; i++) {
@@ -805,22 +823,6 @@ struct HuffmanTable {
       nbits[256 + i] = tail_base + tail_nbits[i];
     }
     nbits[285] = free_nbits[32];
-  }
-
-  void ComputeCanonicalCode(const uint8_t *nbits, uint16_t *bits) {
-    uint8_t code_length_counts[16] = {};
-    for (size_t i = 0; i < 286; i++) {
-      code_length_counts[nbits[i]]++;
-    }
-    uint16_t next_code[16] = {};
-    uint16_t code = 0;
-    for (size_t i = 1; i < 16; i++) {
-      code = (code + code_length_counts[i - 1]) << 1;
-      next_code[i] = code;
-    }
-    for (size_t i = 0; i < 286; i++) {
-      bits[i] = BitReverse(nbits[i], next_code[nbits[i]]++);
-    }
   }
 
   void FillNBits() {
@@ -958,7 +960,7 @@ struct BitWriter {
   uint64_t buffer = 0;
 };
 
-static void WriteHuffmanCode(const HuffmanTable &table,
+static void WriteHuffmanCode(const uint8_t *nbits,
                              BitWriter *__restrict writer) {
   constexpr uint8_t kCodeLengthNbits[] = {
       4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 0, 0, 0,
@@ -974,7 +976,7 @@ static void WriteHuffmanCode(const HuffmanTable &table,
   }
 
   for (size_t i = 0; i < 286; i++) {
-    writer->Write(4, kBitReverseNibbleLookup[table.nbits[i]]);
+    writer->Write(4, kBitReverseNibbleLookup[nbits[i]]);
   }
   writer->Write(4, 0b1000);
 }
@@ -2819,18 +2821,16 @@ static void UpdateAdler32Span(uint32_t &s1, uint32_t &s2,
 static bool ShouldUseStoredBlock(size_t height, size_t sampled_rows,
                                  size_t bytes_per_line,
                                  const uint64_t *symbol_counts,
-                                 const HuffmanTable &huffman_table,
-                                 uint8_t filter_sym) {
+                                 const uint8_t *nbits, uint8_t filter_sym) {
   if (height == 0 || sampled_rows == 0) {
     return false;
   }
-  uint64_t est_bits = uint64_t(sampled_rows) * huffman_table.nbits[filter_sym];
+  uint64_t est_bits = uint64_t(sampled_rows) * nbits[filter_sym];
   for (size_t s = 0; s < 256; s++) {
-    est_bits += symbol_counts[s] * huffman_table.nbits[s];
+    est_bits += symbol_counts[s] * nbits[s];
   }
   for (size_t i = 0; i < 29; i++) {
-    est_bits += symbol_counts[257 + i] *
-                (huffman_table.nbits[257 + i] + kLZ77NBits[i] + 1);
+    est_bits += symbol_counts[257 + i] * (nbits[257 + i] + kLZ77NBits[i] + 1);
   }
   uint64_t total_raw_bytes = uint64_t(height) * (bytes_per_line + 1);
   uint64_t stored_bits =
@@ -3175,7 +3175,7 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
     HuffmanTable huffman_table(symbol_counts);
 
     if (ShouldUseStoredBlock(bh, sampled_rows, bytes_per_line, symbol_counts,
-                             huffman_table, filter_sym)) {
+                             huffman_table.nbits, filter_sym)) {
       EncodeStoredRows(data, width, row_stride, by0, by1, num_channels,
                        bytes_per_channel, bytes_per_line, options, swap_16,
                        is_last, s1, s2, idat);
@@ -3183,7 +3183,7 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
     }
 
     writer.Write(3, is_last ? 0b101 : 0b100);
-    WriteHuffmanCode(huffman_table, &writer);
+    WriteHuffmanCode(huffman_table.nbits, &writer);
 
     size_t enc_last = ~size_t(0);
     for (size_t y = by0; y < by1; y++) {
