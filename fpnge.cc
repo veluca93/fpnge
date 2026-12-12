@@ -1147,32 +1147,38 @@ static FORCE_INLINE uint32_t hadd(Vec v) {
   return _mm_cvtsi128_si32(sum);
 }
 
-template <size_t predictor>
-static FORCE_INLINE Vec PredictVec(const unsigned char *current_buf,
-                                   const unsigned char *top_buf,
-                                   const unsigned char *left_buf,
-                                   const unsigned char *topleft_buf,
-                                   size_t offset) {
+static FORCE_INLINE Vec ShiftLeftBytes(Vec v, size_t bpp) {
   using S = DefaultSimd;
-  auto data = S::load(current_buf + offset);
+  alignas(16) unsigned char tmp[16 + S::kWidth];
+  _mm_store_si128(reinterpret_cast<__m128i *>(tmp), _mm_setzero_si128());
+  S::storeu(tmp + 16, v);
+  return S::loadu(tmp + 16 - bpp);
+}
+
+static FORCE_INLINE Vec ShiftRightBytes(Vec v, size_t shift) {
+  using S = DefaultSimd;
+  alignas(S::kWidth) unsigned char tmp[S::kWidth * 2];
+  S::store(tmp, v);
+  S::store(tmp + S::kWidth, S::setzero());
+  return S::loadu(tmp + shift);
+}
+
+template <size_t predictor>
+static FORCE_INLINE Vec PredictVecRaw(Vec data, Vec top, Vec left, Vec c) {
+  using S = DefaultSimd;
+  (void)top;
+  (void)left;
+  (void)c;
   if (predictor == 0) {
     return data;
   } else if (predictor == 1) {
-    auto pred = S::loadu(left_buf + offset);
-    return S::sub_epi8(data, pred);
+    return S::sub_epi8(data, left);
   } else if (predictor == 2) {
-    auto pred = S::load(top_buf + offset);
-    return S::sub_epi8(data, pred);
+    return S::sub_epi8(data, top);
   } else if (predictor == 3) {
-    auto left = S::loadu(left_buf + offset);
-    auto top = S::load(top_buf + offset);
     auto pred = S::sub_epi8(S::add_epi8(top, left), S::avg_epu8(top, left));
     return S::sub_epi8(data, pred);
   } else {
-    auto left = S::loadu(left_buf + offset);
-    auto top = S::load(top_buf + offset);
-    auto c = S::loadu(topleft_buf + offset);
-
     auto a = S::min_epu8(left, top);
     auto b = S::max_epu8(left, top);
 
@@ -1199,6 +1205,43 @@ static FORCE_INLINE Vec PredictVec(const unsigned char *current_buf,
   }
 }
 
+template <size_t predictor, bool is_first = false>
+static FORCE_INLINE Vec PredictVec(const unsigned char *cur,
+                                   const unsigned char *top, size_t bpp,
+                                   size_t off) {
+  using S = DefaultSimd;
+  auto data = S::loadu(cur + off);
+  if (predictor == 0) {
+    return data;
+  }
+  auto zero = S::setzero();
+  auto topv = (predictor >= 2) ? S::loadu(top + off) : zero;
+  if (predictor == 2) {
+    return S::sub_epi8(data, topv);
+  }
+  ptrdiff_t loff = static_cast<ptrdiff_t>(off) - static_cast<ptrdiff_t>(bpp);
+  auto left = is_first ? ShiftLeftBytes(data, bpp) : S::loadu(cur + loff);
+  auto tl = (predictor == 4)
+                ? (is_first ? ShiftLeftBytes(topv, bpp) : S::loadu(top + loff))
+                : zero;
+  return PredictVecRaw<predictor>(data, topv, left, tl);
+}
+
+template <size_t predictor>
+static FORCE_INLINE Vec PredictTailVec(const unsigned char *cur,
+                                       const unsigned char *top, size_t bpp,
+                                       size_t bytes_per_line, size_t i) {
+  using S = DefaultSimd;
+  if (bytes_per_line < S::kWidth + bpp) {
+    return (i == 0) ? PredictVec<predictor, true>(cur, top, bpp, 0)
+                    : PredictVec<predictor, false>(cur, top, bpp, i);
+  }
+  size_t shift = S::kWidth - (bytes_per_line - i);
+  return ShiftRightBytes(
+      PredictVec<predictor, false>(cur, top, bpp, bytes_per_line - S::kWidth),
+      shift);
+}
+
 alignas(kSimdWidth) constexpr int32_t _kMaskVec[] = {0,  0,  0,  0,
 #if FPNGE_AVX2
                                                      0,  0,  0,  0,
@@ -1220,8 +1263,7 @@ template <size_t predictor, typename CB_FULL, typename CB_PARTIAL,
           typename CB_ADL, typename CB_RLE, typename CB_MIXED>
 static FORCE_INLINE void
 ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
-           const unsigned char *top_buf, const unsigned char *left_buf,
-           const unsigned char *topleft_buf, CB_FULL &&cb_full,
+           const unsigned char *top_buf, size_t bpp, CB_FULL &&cb_full,
            CB_PARTIAL &&cb_partial, CB_ADL &&cb_adl, CB_RLE &&cb_rle,
            CB_MIXED &&cb_mixed) {
   using S = DefaultSimd;
@@ -1230,14 +1272,12 @@ ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
   constexpr LaneMask kLaneHi = kLaneLo << 15;
   size_t run = 0;
   size_t i = 0;
-  for (; i + S::kWidth <= bytes_per_line; i += S::kWidth) {
-    auto pdata = PredictVec<predictor>(current_row_buf, top_buf, left_buf,
-                                       topleft_buf, i);
+  auto handle_full = [&](Vec pdata, size_t off) FORCE_INLINE_LAMBDA {
     LaneMask nz = S::nonzero_mask(pdata);
     if (nz == 0) {
       run += S::kWidth;
-      cb_adl(pdata, S::kWidth, i, true);
-      continue;
+      cb_adl(pdata, S::kWidth, off, true);
+      return;
     } else if ((((nz - kLaneLo) & ~nz) & kLaneHi) == 0) {
       if (run != 0) {
         cb_rle(run);
@@ -1247,12 +1287,22 @@ ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
     } else {
       cb_mixed(pdata, nz, run);
     }
-    cb_adl(pdata, S::kWidth, i, false);
+    cb_adl(pdata, S::kWidth, off, false);
+  };
+  if (S::kWidth <= bytes_per_line) {
+    handle_full(PredictVec<predictor, true>(current_row_buf, top_buf, bpp, 0),
+                0);
+    i = S::kWidth;
+  }
+  for (; i + S::kWidth <= bytes_per_line; i += S::kWidth) {
+    handle_full(PredictVec<predictor, false>(current_row_buf, top_buf, bpp, i),
+                i);
   }
   size_t bytes_remaining = bytes_per_line - i;
   if (bytes_remaining) {
-    auto pdata = PredictVec<predictor>(current_row_buf, top_buf, left_buf,
-                                       topleft_buf, i);
+    auto pdata =
+        PredictTailVec<predictor>(current_row_buf, top_buf, bpp, bytes_per_line,
+                                  i);
     LaneMask nz = S::nonzero_mask(pdata);
     for (size_t off = 0; off < bytes_remaining; off += 16) {
       size_t len = std::min<size_t>(16, bytes_remaining - off);
@@ -1278,13 +1328,12 @@ template <size_t predictor, typename CB_FULL, typename CB_PARTIAL,
           typename CB_ADL, typename CB_RLE>
 static FORCE_INLINE void
 ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
-           const unsigned char *top_buf, const unsigned char *left_buf,
-           const unsigned char *topleft_buf, CB_FULL &&cb_full,
+           const unsigned char *top_buf, size_t bpp, CB_FULL &&cb_full,
            CB_PARTIAL &&cb_partial, CB_ADL &&cb_adl, CB_RLE &&cb_rle) {
   using S = DefaultSimd;
   ProcessRow<predictor>(
-      bytes_per_line, current_row_buf, top_buf, left_buf, topleft_buf,
-      cb_full, cb_partial, cb_adl, cb_rle,
+      bytes_per_line, current_row_buf, top_buf, bpp, cb_full, cb_partial,
+      cb_adl, cb_rle,
       [&](const Vec pdata, S::LaneMask nz, size_t &run) FORCE_INLINE_LAMBDA {
 #if FPNGE_AVX512
         for (size_t lane = 0; lane < 4; ++lane) {
@@ -1320,28 +1369,27 @@ ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
 
 template <typename CB_FULL, typename CB_PARTIAL, typename CB_ADL,
           typename CB_RLE>
-static void
-ProcessRow(uint8_t predictor, size_t bytes_per_line,
-           const unsigned char *current_row_buf, const unsigned char *top_buf,
-           const unsigned char *left_buf, const unsigned char *topleft_buf,
-           CB_FULL &&cb_full, CB_PARTIAL &&cb_partial, CB_ADL &&cb_adl,
-           CB_RLE &&cb_rle) {
+static void ProcessRow(uint8_t predictor, size_t bytes_per_line,
+                       const unsigned char *current_row_buf,
+                       const unsigned char *top_buf, size_t bpp,
+                       CB_FULL &&cb_full, CB_PARTIAL &&cb_partial,
+                       CB_ADL &&cb_adl, CB_RLE &&cb_rle) {
   if (predictor == 1) {
-    ProcessRow<1>(bytes_per_line, current_row_buf, top_buf, left_buf,
-                  topleft_buf, cb_full, cb_partial, cb_adl, cb_rle);
+    ProcessRow<1>(bytes_per_line, current_row_buf, top_buf, bpp, cb_full,
+                  cb_partial, cb_adl, cb_rle);
   } else if (predictor == 2) {
-    ProcessRow<2>(bytes_per_line, current_row_buf, top_buf, left_buf,
-                  topleft_buf, cb_full, cb_partial, cb_adl, cb_rle);
+    ProcessRow<2>(bytes_per_line, current_row_buf, top_buf, bpp, cb_full,
+                  cb_partial, cb_adl, cb_rle);
   } else if (predictor == 3) {
-    ProcessRow<3>(bytes_per_line, current_row_buf, top_buf, left_buf,
-                  topleft_buf, cb_full, cb_partial, cb_adl, cb_rle);
+    ProcessRow<3>(bytes_per_line, current_row_buf, top_buf, bpp, cb_full,
+                  cb_partial, cb_adl, cb_rle);
   } else if (predictor == 4) {
-    ProcessRow<4>(bytes_per_line, current_row_buf, top_buf, left_buf,
-                  topleft_buf, cb_full, cb_partial, cb_adl, cb_rle);
+    ProcessRow<4>(bytes_per_line, current_row_buf, top_buf, bpp, cb_full,
+                  cb_partial, cb_adl, cb_rle);
   } else {
     assert(predictor == 0);
-    ProcessRow<0>(bytes_per_line, current_row_buf, top_buf, left_buf,
-                  topleft_buf, cb_full, cb_partial, cb_adl, cb_rle);
+    ProcessRow<0>(bytes_per_line, current_row_buf, top_buf, bpp, cb_full,
+                  cb_partial, cb_adl, cb_rle);
   }
 }
 
@@ -1433,9 +1481,9 @@ static FORCE_INLINE void AddSavedCost(Vec bytes, size_t bytes_in_vec,
 template <size_t pred, bool store_pred>
 static void
 TryPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
-             const unsigned char *top_buf, const unsigned char *left_buf,
-             const unsigned char *topleft_buf, unsigned char *predicted_data,
-             const HuffmanTable &table, size_t &best_cost, uint8_t &predictor) {
+             const unsigned char *top_buf, size_t bpp,
+             unsigned char *predicted_data, const HuffmanTable &table,
+             size_t &best_cost, uint8_t &predictor) {
   using S = DefaultSimd;
   size_t cost_rle = 0;
   size_t non_rle_bytes = 0;
@@ -1456,17 +1504,16 @@ TryPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
   };
   if (store_pred) {
     ProcessRow<pred>(
-        bytes_per_line, current_row_buf, top_buf, left_buf, topleft_buf,
-        cost_full_cb, cost_partial_cb,
+        bytes_per_line, current_row_buf, top_buf, bpp, cost_full_cb,
+        cost_partial_cb,
         [=](const Vec pdata, size_t, size_t i, bool) {
           S::store(predicted_data + i, pdata);
         },
         rle_cost_cb);
   } else {
     ProcessRow<pred>(
-        bytes_per_line, current_row_buf, top_buf, left_buf, topleft_buf,
-        cost_full_cb, cost_partial_cb,
-        [](const Vec, size_t, size_t, bool) {}, rle_cost_cb);
+        bytes_per_line, current_row_buf, top_buf, bpp, cost_full_cb,
+        cost_partial_cb, [](const Vec, size_t, size_t, bool) {}, rle_cost_cb);
   }
   size_t cost = cost_rle + non_rle_bytes * HuffmanTable::kMidNBits -
                 hadd<true>(saved_direct);
@@ -1687,9 +1734,9 @@ static FORCE_INLINE void AddApproxCost(Vec &total, Vec pdata, Vec bit_costs,
 
 static uint8_t
 SelectPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
-                const unsigned char *top_buf, const unsigned char *left_buf,
-                const unsigned char *topleft_buf, unsigned char *paeth_data,
-                const HuffmanTable &table, const struct FPNGEOptions *options) {
+                const unsigned char *top_buf, size_t bpp,
+                unsigned char *paeth_data, const HuffmanTable &table,
+                const struct FPNGEOptions *options) {
   using S = DefaultSimd;
   if (options->predictor <= 4) {
     return options->predictor;
@@ -1704,21 +1751,33 @@ SelectPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
     auto cost4 = S::setzero();
     Vec pdata;
 
-    for (; i + S::kWidth <= bytes_per_line; i += S::kWidth) {
-      pdata =
-          PredictVec<1>(current_row_buf, top_buf, left_buf, topleft_buf, i);
+    if (S::kWidth <= bytes_per_line) {
+      pdata = PredictVec<1, true>(current_row_buf, top_buf, bpp, 0);
       AddApproxCost(cost1, pdata, bit_costs);
 
-      pdata =
-          PredictVec<2>(current_row_buf, top_buf, left_buf, topleft_buf, i);
+      pdata = PredictVec<2, true>(current_row_buf, top_buf, bpp, 0);
       AddApproxCost(cost2, pdata, bit_costs);
 
-      pdata =
-          PredictVec<3>(current_row_buf, top_buf, left_buf, topleft_buf, i);
+      pdata = PredictVec<3, true>(current_row_buf, top_buf, bpp, 0);
       AddApproxCost(cost3, pdata, bit_costs);
 
-      pdata =
-          PredictVec<4>(current_row_buf, top_buf, left_buf, topleft_buf, i);
+      pdata = PredictVec<4, true>(current_row_buf, top_buf, bpp, 0);
+      AddApproxCost(cost4, pdata, bit_costs);
+      S::store(paeth_data, pdata);
+      i = S::kWidth;
+    }
+
+    for (; i + S::kWidth <= bytes_per_line; i += S::kWidth) {
+      pdata = PredictVec<1>(current_row_buf, top_buf, bpp, i);
+      AddApproxCost(cost1, pdata, bit_costs);
+
+      pdata = PredictVec<2>(current_row_buf, top_buf, bpp, i);
+      AddApproxCost(cost2, pdata, bit_costs);
+
+      pdata = PredictVec<3>(current_row_buf, top_buf, bpp, i);
+      AddApproxCost(cost3, pdata, bit_costs);
+
+      pdata = PredictVec<4>(current_row_buf, top_buf, bpp, i);
       AddApproxCost(cost4, pdata, bit_costs);
       S::store(paeth_data + i, pdata);
     }
@@ -1729,19 +1788,19 @@ SelectPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
       auto maskv = S::loadu(kMaskVec - bytes_remaining);
 
       pdata =
-          PredictVec<1>(current_row_buf, top_buf, left_buf, topleft_buf, i);
+          PredictTailVec<1>(current_row_buf, top_buf, bpp, bytes_per_line, i);
       AddApproxCost(cost1, pdata, bit_costs, maskv);
 
       pdata =
-          PredictVec<2>(current_row_buf, top_buf, left_buf, topleft_buf, i);
+          PredictTailVec<2>(current_row_buf, top_buf, bpp, bytes_per_line, i);
       AddApproxCost(cost2, pdata, bit_costs, maskv);
 
       pdata =
-          PredictVec<3>(current_row_buf, top_buf, left_buf, topleft_buf, i);
+          PredictTailVec<3>(current_row_buf, top_buf, bpp, bytes_per_line, i);
       AddApproxCost(cost3, pdata, bit_costs, maskv);
 
       pdata =
-          PredictVec<4>(current_row_buf, top_buf, left_buf, topleft_buf, i);
+          PredictTailVec<4>(current_row_buf, top_buf, bpp, bytes_per_line, i);
       AddApproxCost(cost4, pdata, bit_costs, maskv);
       S::store(paeth_data + i, pdata);
     }
@@ -1765,17 +1824,17 @@ SelectPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
   uint8_t predictor = 4;
   size_t best_cost = ~size_t{0};
   TryPredictor<1, /*store_pred=*/false>(bytes_per_line, current_row_buf,
-                                        top_buf, left_buf, topleft_buf, nullptr,
-                                        table, best_cost, predictor);
+                                        top_buf, bpp, nullptr, table, best_cost,
+                                        predictor);
   TryPredictor<2, /*store_pred=*/false>(bytes_per_line, current_row_buf,
-                                        top_buf, left_buf, topleft_buf, nullptr,
-                                        table, best_cost, predictor);
+                                        top_buf, bpp, nullptr, table, best_cost,
+                                        predictor);
   TryPredictor<3, /*store_pred=*/false>(bytes_per_line, current_row_buf,
-                                        top_buf, left_buf, topleft_buf, nullptr,
-                                        table, best_cost, predictor);
+                                        top_buf, bpp, nullptr, table, best_cost,
+                                        predictor);
   TryPredictor<4, /*store_pred=*/true>(bytes_per_line, current_row_buf, top_buf,
-                                       left_buf, topleft_buf, paeth_data, table,
-                                       best_cost, predictor);
+                                       bpp, paeth_data, table, best_cost,
+                                       predictor);
   return predictor;
 }
 
@@ -2071,9 +2130,7 @@ template <size_t predictor>
 static NOINLINE void
 EncodeRowImpl(size_t bytes_per_line,
               const unsigned char *__restrict current_row_buf,
-              const unsigned char *__restrict top_buf,
-              const unsigned char *__restrict left_buf,
-              const unsigned char *__restrict topleft_buf,
+              const unsigned char *__restrict top_buf, size_t bpp,
               const HuffmanTable &table, uint32_t &s1, uint32_t &s2,
               BitWriter *__restrict writer) {
   using S = DefaultSimd;
@@ -2119,13 +2176,13 @@ EncodeRowImpl(size_t bytes_per_line,
     EncodeMixed64(pdata, nz, run, table, writer);
     lw = *writer;
   };
-  ProcessRow<predictor>(bytes_per_line, current_row_buf, top_buf, left_buf,
-                        topleft_buf, encode_full_cb, encode_partial_cb,
-                        adler_chunk_cb, encode_rle_cb, encode_mixed_cb);
+  ProcessRow<predictor>(bytes_per_line, current_row_buf, top_buf, bpp,
+                        encode_full_cb, encode_partial_cb, adler_chunk_cb,
+                        encode_rle_cb, encode_mixed_cb);
 #else
-  ProcessRow<predictor>(bytes_per_line, current_row_buf, top_buf, left_buf,
-                        topleft_buf, encode_full_cb, encode_partial_cb,
-                        adler_chunk_cb, encode_rle_cb);
+  ProcessRow<predictor>(bytes_per_line, current_row_buf, top_buf, bpp,
+                        encode_full_cb, encode_partial_cb, adler_chunk_cb,
+                        encode_rle_cb);
 #endif
 
   adler.Flush();
@@ -2136,44 +2193,43 @@ EncodeRowImpl(size_t bytes_per_line,
 
 static void
 EncodeOneRow(size_t bytes_per_line, const unsigned char *current_row_buf,
-             const unsigned char *top_buf, const unsigned char *left_buf,
-             const unsigned char *topleft_buf, unsigned char *paeth_data,
-             const HuffmanTable &table, uint32_t &s1, uint32_t &s2,
-             BitWriter *__restrict writer, const struct FPNGEOptions *options) {
-  uint8_t predictor =
-      SelectPredictor(bytes_per_line, current_row_buf, top_buf, left_buf,
-                      topleft_buf, paeth_data, table, options);
+             const unsigned char *top_buf, size_t bpp,
+             unsigned char *paeth_data, const HuffmanTable &table, uint32_t &s1,
+             uint32_t &s2, BitWriter *__restrict writer,
+             const struct FPNGEOptions *options) {
+  uint8_t predictor = SelectPredictor(bytes_per_line, current_row_buf, top_buf,
+                                      bpp, paeth_data, table, options);
 
   writer->Write(table.first16_nbits[predictor], table.first16_bits[predictor]);
   UpdateAdler32(s1, s2, predictor);
 
   if (options->predictor > 4 && predictor == 4) {
     // re-use Paeth data
-    EncodeRowImpl<0>(bytes_per_line, paeth_data, nullptr, nullptr, nullptr,
-                     table, s1, s2, writer);
+    EncodeRowImpl<0>(bytes_per_line, paeth_data, nullptr, bpp, table, s1, s2,
+                     writer);
   } else if (predictor == 1) {
-    EncodeRowImpl<1>(bytes_per_line, current_row_buf, top_buf, left_buf,
-                     topleft_buf, table, s1, s2, writer);
+    EncodeRowImpl<1>(bytes_per_line, current_row_buf, top_buf, bpp, table, s1,
+                     s2, writer);
   } else if (predictor == 2) {
-    EncodeRowImpl<2>(bytes_per_line, current_row_buf, top_buf, left_buf,
-                     topleft_buf, table, s1, s2, writer);
+    EncodeRowImpl<2>(bytes_per_line, current_row_buf, top_buf, bpp, table, s1,
+                     s2, writer);
   } else if (predictor == 3) {
-    EncodeRowImpl<3>(bytes_per_line, current_row_buf, top_buf, left_buf,
-                     topleft_buf, table, s1, s2, writer);
+    EncodeRowImpl<3>(bytes_per_line, current_row_buf, top_buf, bpp, table, s1,
+                     s2, writer);
   } else if (predictor == 4) {
-    EncodeRowImpl<4>(bytes_per_line, current_row_buf, top_buf, left_buf,
-                     topleft_buf, table, s1, s2, writer);
+    EncodeRowImpl<4>(bytes_per_line, current_row_buf, top_buf, bpp, table, s1,
+                     s2, writer);
   } else {
     assert(predictor == 0);
-    EncodeRowImpl<0>(bytes_per_line, current_row_buf, top_buf, left_buf,
-                     topleft_buf, table, s1, s2, writer);
+    EncodeRowImpl<0>(bytes_per_line, current_row_buf, top_buf, bpp, table, s1,
+                     s2, writer);
   }
 }
 
 static void
 CollectSymbolCounts(size_t bytes_per_line, const unsigned char *current_row_buf,
-                    const unsigned char *top_buf, const unsigned char *left_buf,
-                    const unsigned char *topleft_buf, unsigned char *paeth_data,
+                    const unsigned char *top_buf, size_t bpp,
+                    unsigned char *paeth_data,
                     uint64_t *__restrict symbol_counts,
                     uint64_t (*__restrict striped_counts)[256],
                     const struct FPNGEOptions *options) {
@@ -2233,23 +2289,21 @@ CollectSymbolCounts(size_t bytes_per_line, const unsigned char *current_row_buf,
     // filter selection here seems to be slightly more effective when using the
     // approximate selector; more investigation is probably warranted
     static const HuffmanTable dummy_table;
-    uint8_t predictor =
-        SelectPredictor(bytes_per_line, current_row_buf, top_buf, left_buf,
-                        topleft_buf, paeth_data, dummy_table, options);
+    uint8_t predictor = SelectPredictor(
+        bytes_per_line, current_row_buf, top_buf, bpp, paeth_data, dummy_table,
+        options);
     if (predictor == 4) {
-      ProcessRow<0>(bytes_per_line, paeth_data, nullptr, nullptr, nullptr,
-                    encode_full_cb, encode_chunk_cb, adler_chunk_cb,
-                    encode_rle_cb);
+      ProcessRow<0>(bytes_per_line, paeth_data, nullptr, bpp, encode_full_cb,
+                    encode_chunk_cb, adler_chunk_cb, encode_rle_cb);
     } else {
-      ProcessRow(predictor, bytes_per_line, current_row_buf, top_buf, left_buf,
-                 topleft_buf, encode_full_cb, encode_chunk_cb, adler_chunk_cb,
+      ProcessRow(predictor, bytes_per_line, current_row_buf, top_buf, bpp,
+                 encode_full_cb, encode_chunk_cb, adler_chunk_cb,
                  encode_rle_cb);
     }
   } else {
     uint8_t predictor = options->predictor > 4 ? 4 : options->predictor;
-    ProcessRow(predictor, bytes_per_line, current_row_buf, top_buf, left_buf,
-               topleft_buf, encode_full_cb, encode_chunk_cb, adler_chunk_cb,
-               encode_rle_cb);
+    ProcessRow(predictor, bytes_per_line, current_row_buf, top_buf, bpp,
+               encode_full_cb, encode_chunk_cb, adler_chunk_cb, encode_rle_cb);
   }
 }
 
@@ -2790,10 +2844,6 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
         aligned_buf_ptr + (y % 2 ? bytes_per_line_buf : 0);
     const unsigned char *top_buf =
         aligned_buf_ptr + ((y + 1) % 2 ? bytes_per_line_buf : 0);
-    const unsigned char *left_buf =
-        current_row_buf - bytes_per_channel * num_channels;
-    const unsigned char *topleft_buf =
-        top_buf - bytes_per_channel * num_channels;
 
     CopyRow(current_row_buf, current_row_in, num_channels, bytes_per_channel,
             (FPNGEColorChannelOrder)options->channel_order, swap_16, width);
@@ -2801,9 +2851,9 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
       continue;
     }
 
-    CollectSymbolCounts(bytes_per_line, current_row_buf, top_buf, left_buf,
-                        topleft_buf, aligned_pdata_ptr, symbol_counts,
-                        striped_counts, options);
+    CollectSymbolCounts(bytes_per_line, current_row_buf, top_buf, bpp,
+                        aligned_pdata_ptr, symbol_counts, striped_counts,
+                        options);
     sampled_rows++;
   }
   for (size_t s = 0; s < 256; s++) {
@@ -2834,17 +2884,12 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
         aligned_buf_ptr + (y % 2 ? bytes_per_line_buf : 0);
     const unsigned char *top_buf =
         aligned_buf_ptr + ((y + 1) % 2 ? bytes_per_line_buf : 0);
-    const unsigned char *left_buf =
-        current_row_buf - bytes_per_channel * num_channels;
-    const unsigned char *topleft_buf =
-        top_buf - bytes_per_channel * num_channels;
 
     CopyRow(current_row_buf, current_row_in, num_channels, bytes_per_channel,
             (FPNGEColorChannelOrder)options->channel_order, swap_16, width);
 
-    EncodeOneRow(bytes_per_line, current_row_buf, top_buf, left_buf,
-                 topleft_buf, aligned_pdata_ptr, huffman_table, s1, s2, &writer,
-                 options);
+    EncodeOneRow(bytes_per_line, current_row_buf, top_buf, bpp,
+                 aligned_pdata_ptr, huffman_table, s1, s2, &writer, options);
 
     idat.Update();
   }
