@@ -1,11 +1,11 @@
-#!/bin/bash -e                                                                                                                              
+#!/bin/bash -e
 # Copyright 2021 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#    https:#www.apache.org/licenses/LICENSE-2.0
+#    https://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -16,14 +16,13 @@
 mkdir -p build
 cd build
 
-CXX=clang++
+CXX="${CXX:-clang++}"
 
-[ -f lodepng.cpp ] || wget https://raw.githubusercontent.com/lvandeve/lodepng/8c6a9e30576f07bf470ad6f09458a2dcd7a6a84a/lodepng.cpp
-[ -f lodepng.h ] || wget https://raw.githubusercontent.com/lvandeve/lodepng/8c6a9e30576f07bf470ad6f09458a2dcd7a6a84a/lodepng.h
+[ -f lodepng.cpp ] || (wget -O lodepng.cpp.tmp https://raw.githubusercontent.com/lvandeve/lodepng/8c6a9e30576f07bf470ad6f09458a2dcd7a6a84a/lodepng.cpp && mv lodepng.cpp.tmp lodepng.cpp)
+[ -f lodepng.h ] || (wget -O lodepng.h.tmp https://raw.githubusercontent.com/lvandeve/lodepng/8c6a9e30576f07bf470ad6f09458a2dcd7a6a84a/lodepng.h && mv lodepng.h.tmp lodepng.h)
 [ -f lodepng.o ] || $CXX lodepng.cpp -O3 -o lodepng.o -c
 
 $CXX -O3 -march=native -g -Wall "$@" \
   -I. lodepng.o \
   ../fpnge.cc ../fpnge_main.cc \
   -o fpnge
-

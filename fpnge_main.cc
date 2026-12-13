@@ -34,8 +34,9 @@ static int print_usage(const char *app) {
 }
 
 int main(int argc, char **argv) {
+  const char *app = (argc > 0 && argv[0]) ? argv[0] : "fpnge";
   if (argc < 3) {
-    return print_usage(argv[0]);
+    return print_usage(app);
   }
 
   int comp_level = FPNGE_COMPRESS_LEVEL_DEFAULT;
@@ -44,6 +45,10 @@ int main(int argc, char **argv) {
 
   int arg_p = 1;
   for (; arg_p < argc; arg_p++) {
+    if (strcmp(argv[arg_p], "--") == 0) {
+      arg_p++;
+      break;
+    }
     if (argv[arg_p][0] != '-')
       break;
     char opt = argv[arg_p][1];
@@ -53,24 +58,24 @@ int main(int argc, char **argv) {
     } else if (opt == 'r') {
       const char *val = argv[arg_p] + 2;
       if (*val < '0' || *val > '9') {
-        return print_usage(argv[0]);
+        return print_usage(app);
       }
       errno = 0;
       char *end = nullptr;
       unsigned long long parsed = strtoull(val, &end, 10);
       if (errno == ERANGE || end == val || *end != '\0' || parsed > SIZE_MAX) {
-        return print_usage(argv[0]);
+        return print_usage(app);
       }
       num_reps = static_cast<size_t>(parsed);
     } else if (strcmp(argv[arg_p], "-pq") == 0) {
       cicp_colorspace = FPNGE_CICP_PQ;
     } else {
-      return print_usage(argv[0]);
+      return print_usage(app);
     }
   }
 
   if (arg_p + 2 != argc) {
-    return print_usage(argv[0]);
+    return print_usage(app);
   }
 
   const char *in = argv[arg_p];
@@ -83,28 +88,21 @@ int main(int argc, char **argv) {
     fprintf(stderr, "error opening %s: %s\n", in, strerror(errno));
     return 1;
   }
-  if (fseek(infile, 0, SEEK_END) != 0) {
-    fprintf(stderr, "error seeking %s: %s\n", in, strerror(errno));
-    fclose(infile);
-    return 1;
-  }
-  long file_size = ftell(infile);
-  if (file_size < 0) {
-    fprintf(stderr, "error telling size of %s: %s\n", in, strerror(errno));
-    fclose(infile);
-    return 1;
-  }
-  if (fseek(infile, 0, SEEK_SET) != 0) {
-    fprintf(stderr, "error rewinding %s: %s\n", in, strerror(errno));
-    fclose(infile);
-    return 1;
-  }
-  std::vector<unsigned char> in_data(static_cast<size_t>(file_size));
-  if (!in_data.empty() &&
-      fread(in_data.data(), 1, in_data.size(), infile) != in_data.size()) {
-    fprintf(stderr, "error reading from %s: %s\n", in, strerror(errno));
-    fclose(infile);
-    return 1;
+  std::vector<unsigned char> in_data;
+  unsigned char chunk[65536];
+  for (;;) {
+    size_t n = fread(chunk, 1, sizeof(chunk), infile);
+    if (ferror(infile)) {
+      fprintf(stderr, "error reading from %s: %s\n", in, strerror(errno));
+      fclose(infile);
+      return 1;
+    }
+    if (n > 0) {
+      in_data.insert(in_data.end(), chunk, chunk + n);
+    }
+    if (n < sizeof(chunk)) {
+      break;
+    }
   }
   fclose(infile);
 
@@ -133,7 +131,8 @@ int main(int argc, char **argv) {
   }
   lodepng_state_cleanup(&state);
 
-  if (lodepng_chunk_find_const(in_data.data() + 8,
+  if (in_data.size() >= 8 &&
+      lodepng_chunk_find_const(in_data.data() + 8,
                                in_data.data() + in_data.size(), "tRNS")) {
     has_alpha = true;
   }
@@ -170,7 +169,7 @@ int main(int argc, char **argv) {
   }
 
   if (num_reps > 0) {
-    auto start = std::chrono::high_resolution_clock::now();
+    auto start = std::chrono::steady_clock::now();
     for (size_t _ = 0; _ < num_reps; _++) {
       encoded_size = FPNGEEncode(bytes_per_channel, num_c, png, width,
                                  width * num_c * bytes_per_channel, height,
@@ -179,7 +178,7 @@ int main(int argc, char **argv) {
         break;
       }
     }
-    auto stop = std::chrono::high_resolution_clock::now();
+    auto stop = std::chrono::steady_clock::now();
     if (encoded_size != 0) {
       double us =
           std::chrono::duration_cast<std::chrono::nanoseconds>(stop - start)
@@ -215,6 +214,9 @@ int main(int argc, char **argv) {
     fprintf(stderr, "error writing to %s: %s\n", out, strerror(errno));
   }
   if (fclose(o) != 0) {
+    if (write_ok) {
+      fprintf(stderr, "error closing %s: %s\n", out, strerror(errno));
+    }
     write_ok = 0;
   }
   free(png);
