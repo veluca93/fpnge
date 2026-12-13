@@ -11,18 +11,18 @@ jobs:
   build-and-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
         with:
           submodules: recursive
       - name: Install ImageMagick
-        run: sudo apt install imagemagick
+        run: sudo apt install -y imagemagick
       - run: cd $GITHUB_WORKSPACE
       - run: ./test.sh
 
   fuzz:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
       - name: Build and smoke-test fuzzer
-        run: ./fuzz.sh -max_total_time=10
+        run: ./fuzz.sh -max_total_time=30
 
