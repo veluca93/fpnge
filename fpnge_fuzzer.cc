@@ -501,9 +501,16 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   }
   if (!use_default_options) {
     auto expect_reject = [&](const FPNGEOptions &bad_opt, const char *label) {
+      std::vector<uint8_t> tmp;
+      const size_t need = FPNGEOutputAllocSize(bytes_per_channel, num_channels,
+                                               width, height, &bad_opt);
+      if (need > output.size()) {
+        tmp.resize(need);
+      }
+      uint8_t *dst = tmp.empty() ? output.data() : tmp.data();
+      size_t dst_sz = tmp.empty() ? output.size() : tmp.size();
       if (FPNGEEncode(bytes_per_channel, num_channels, raw_pixels.data(), width,
-                      row_stride, height, output.data(), output.size(),
-                      &bad_opt) != 0) {
+                      row_stride, height, dst, dst_sz, &bad_opt) != 0) {
         FAIL("FPNGEEncode accepted invalid %s", label);
       }
     };
@@ -525,14 +532,26 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     bad = options;
     bad.cicp_colorspace = 2;
     expect_reject(bad, "cicp_colorspace");
-    const FPNGEAdditionalChunk bad_chunks[2] = {
+    const FPNGEAdditionalChunk bad_chunks[4] = {
         {{'1', '2', '3', '4'}, nullptr, 0},
         {{'I', 'H', 'D', 'R'}, nullptr, 0},
+        {{'A', 'b', 'c', 'd'}, nullptr, 0},
+        {{'a', 'b', 'c', 'd'}, nullptr, 0},
     };
     bad = options;
     bad.num_additional_chunks = 1;
-    bad.additional_chunks = &bad_chunks[fill_byte & 1u];
+    bad.additional_chunks = &bad_chunks[fill_byte & 3u];
     expect_reject(bad, "additional chunk name");
+    if (cicp_colorspace != FPNGE_CICP_NONE) {
+      const FPNGEAdditionalChunk dup_cicp = {{'c', 'I', 'C', 'P'}, nullptr, 0};
+      bad = options;
+      bad.num_additional_chunks = 1;
+      bad.additional_chunks = &dup_cicp;
+      expect_reject(bad, "duplicate cICP chunk");
+    }
+    FPNGEFillOptions(nullptr, FPNGE_COMPRESS_LEVEL_DEFAULT, FPNGE_CICP_NONE);
+    FPNGEFillOptions(&bad, FPNGE_COMPRESS_LEVEL_DEFAULT, 256);
+    expect_reject(bad, "out-of-range cicp_colorspace from FPNGEFillOptions");
   }
   if (FPNGEOutputAllocSize(3, num_channels, width, height, nullptr) != 0 ||
       FPNGEOutputAllocSize(bytes_per_channel, 5, width, height, nullptr) != 0 ||

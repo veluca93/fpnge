@@ -179,7 +179,7 @@ clang++ -march=native "${COMMON_FLAGS[@]}" -o build/fpnge_fuzzer
 clang++ -msse4.1 -mno-pclmul "${COMMON_FLAGS[@]}" -o build/fpnge_fuzzer_dispatch
 
 if grep -qw avx512vbmi <<<"$CPU_FLAGS"; then
-  clang++ -mavx512f -mavx512bw -mavx512vl -mavx2 -mbmi2 -mpclmul -mno-avx512vbmi -DFPNGE_DISABLE_DYNAMIC_DISPATCH "${COMMON_FLAGS[@]}" -o build/fpnge_fuzzer_avx512
+  clang++ -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx2 -mbmi2 -mpclmul -mno-avx512vbmi -DFPNGE_DISABLE_DYNAMIC_DISPATCH "${COMMON_FLAGS[@]}" -o build/fpnge_fuzzer_avx512
   TARGETS+=(build/fpnge_fuzzer_avx512)
 fi
 if grep -qw avx512f <<<"$CPU_FLAGS"; then

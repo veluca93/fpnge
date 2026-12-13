@@ -19,6 +19,7 @@
 #include <array>
 #include <assert.h>
 #include <cstddef>
+#include <new>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,9 +41,8 @@
 #define NOINLINE __attribute__((noinline))
 #endif
 
-#if defined(__x86_64__) || defined(__amd64__) || defined(__LP64) ||            \
-    defined(_M_X64) || defined(_M_AMD64) ||                                    \
-    (defined(_WIN64) && !defined(_M_ARM64))
+#if defined(__x86_64__) || defined(__amd64__) || defined(_M_X64) ||            \
+    defined(_M_AMD64) || (defined(_WIN64) && !defined(_M_ARM64))
 #define PLATFORM_AMD64 1
 #endif
 
@@ -82,7 +82,7 @@
 #endif
 
 #if FPNGE_ALLOW_EVEX512 && defined(__AVX512F__) && defined(__AVX512BW__) &&    \
-    defined(__AVX512VL__) && defined(__AVX2__)
+    defined(__AVX512DQ__) && defined(__AVX512VL__) && defined(__AVX2__)
 #define FPNGE_COMPILE_AVX512 1
 #else
 #define FPNGE_COMPILE_AVX512 0
@@ -106,7 +106,7 @@
      FPNGE_COMPILE_VPCLMULQDQ)
 #define FPNGE_NEED_AVX512VBMI_DISPATCH 0
 #elif (defined(__clang__) && __clang_major__ >= 11) ||                         \
-    (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 8)
+    (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 11)
 #define FPNGE_NEED_AVX512VBMI_DISPATCH 1
 #else
 #define FPNGE_NEED_AVX512VBMI_DISPATCH 0
@@ -128,7 +128,7 @@
 #endif
 
 #if ((defined(__clang__) && __clang_major__ >= 5) ||                           \
-     (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 6)) &&           \
+     (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 9)) &&           \
     !defined(_MSC_VER) && defined(PLATFORM_AMD64) &&                           \
     (defined(__SSE4_1__) || FPNGE_COMPILE_AVX2) &&                             \
     (FPNGE_NEED_AVX2_DISPATCH || FPNGE_NEED_AVX512_DISPATCH ||                 \
@@ -192,17 +192,18 @@ namespace avx2 {
 #if FPNGE_NEED_AVX512_DISPATCH
 #ifdef __clang__
 #pragma clang attribute push(                                                  \
-    __attribute__((target("avx,avx2,pclmul,bmi2,avx512f,avx512bw,avx512vl"     \
-                          FPNGE_EVEX512_TARGET))),                             \
+    __attribute__((target(                                                     \
+        "avx,avx2,pclmul,bmi2,avx512f,avx512bw,avx512dq,avx512vl"              \
+        FPNGE_EVEX512_TARGET))),                                               \
     apply_to = function)
 #elif defined(__GNUC__)
 #pragma GCC push_options
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpsabi"
 #if FPNGE_HAS_EVEX512_FEATURE
-#pragma GCC target("avx,avx2,pclmul,bmi2,avx512f,avx512bw,avx512vl,evex512")
+#pragma GCC target("avx,avx2,pclmul,bmi2,avx512f,avx512bw,avx512dq,avx512vl,evex512")
 #else
-#pragma GCC target("avx,avx2,pclmul,bmi2,avx512f,avx512bw,avx512vl")
+#pragma GCC target("avx,avx2,pclmul,bmi2,avx512f,avx512bw,avx512dq,avx512vl")
 #endif
 #endif
 namespace avx512 {
@@ -230,7 +231,7 @@ namespace avx512 {
 #ifdef __clang__
 #pragma clang attribute push(                                                  \
     __attribute__((target(                                                     \
-        "avx,avx2,pclmul,bmi2,avx512f,avx512bw,avx512vl,avx512vbmi,"           \
+        "avx,avx2,pclmul,bmi2,avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi,"  \
         "vpclmulqdq" FPNGE_EVEX512_TARGET))),                                  \
     apply_to = function)
 #elif defined(__GNUC__)
@@ -238,9 +239,9 @@ namespace avx512 {
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpsabi"
 #if FPNGE_HAS_EVEX512_FEATURE
-#pragma GCC target("avx,avx2,pclmul,bmi2,avx512f,avx512bw,avx512vl,avx512vbmi,vpclmulqdq,evex512")
+#pragma GCC target("avx,avx2,pclmul,bmi2,avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi,vpclmulqdq,evex512")
 #else
-#pragma GCC target("avx,avx2,pclmul,bmi2,avx512f,avx512bw,avx512vl,avx512vbmi,vpclmulqdq")
+#pragma GCC target("avx,avx2,pclmul,bmi2,avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi,vpclmulqdq")
 #endif
 #endif
 namespace avx512vbmi {
@@ -269,13 +270,14 @@ using EncodeImplFn = size_t (*)(size_t, size_t, const void *, size_t, size_t,
                                 size_t, void *, size_t,
                                 const struct FPNGEOptions *);
 
-static NOINLINE EncodeImplFn SelectEncodeImpl() {
+static NOINLINE EncodeImplFn SelectEncodeImpl() noexcept {
   __builtin_cpu_init();
   if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("pclmul") &&
       __builtin_cpu_supports("bmi2")) {
 #if FPNGE_NEED_AVX512_DISPATCH || FPNGE_NEED_AVX512VBMI_DISPATCH
     if (__builtin_cpu_supports("avx512f") &&
         __builtin_cpu_supports("avx512bw") &&
+        __builtin_cpu_supports("avx512dq") &&
         __builtin_cpu_supports("avx512vl")) {
 #if FPNGE_NEED_AVX512VBMI_DISPATCH
       if (__builtin_cpu_supports("avx512vbmi") &&
@@ -293,15 +295,6 @@ static NOINLINE EncodeImplFn SelectEncodeImpl() {
 #endif
   }
   return &base::FPNGEEncodeImpl;
-}
-
-extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
-                              const void *data, size_t width, size_t row_stride,
-                              size_t height, void *output, size_t output_size,
-                              const struct FPNGEOptions *options) {
-  static const EncodeImplFn impl = SelectEncodeImpl();
-  return impl(bytes_per_channel, num_channels, data, width, row_stride, height,
-              output, output_size, options);
 }
 
 #undef FPNGE_SELF_INCLUDE
@@ -2438,12 +2431,12 @@ CollectSymbolCounts(size_t bytes_per_line, const unsigned char *current_row_buf,
 static bool IsValidAdditionalChunkName(const char name[4]) {
   for (size_t i = 0; i < 4; i++) {
     unsigned char c = static_cast<unsigned char>(name[i]);
-    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) {
+    bool lo = (c >= 'a' && c <= 'z'), hi = (c >= 'A' && c <= 'Z');
+    if ((i == 0 && !lo) || (i == 2 && !hi) || (!lo && !hi)) {
       return false;
     }
   }
-  return memcmp(name, "IHDR", 4) != 0 && memcmp(name, "IDAT", 4) != 0 &&
-         memcmp(name, "IEND", 4) != 0 && memcmp(name, "PLTE", 4) != 0;
+  return true;
 }
 
 static void AppendBE32(uint32_t value, BitWriter *__restrict writer) {
@@ -3041,22 +3034,19 @@ static void EncodeOneRowFull256(size_t bytes_per_line,
 
 } // namespace
 
-#ifdef FPNGE_SELF_INCLUDE
 static NOINLINE size_t FPNGEEncodeImpl(size_t bytes_per_channel,
                                        size_t num_channels,
-#else
-extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
-#endif
-                              const void *data, size_t width, size_t row_stride,
-                              size_t height, void *output, size_t output_size,
-                              const struct FPNGEOptions *options) {
+                                       const void *data, size_t width,
+                                       size_t row_stride, size_t height,
+                                       void *output, size_t output_size,
+                                       const struct FPNGEOptions *options) {
   size_t required_output = FPNGEOutputAllocSize(
       bytes_per_channel, num_channels, width, height, options);
   if (required_output == 0 || output_size < required_output ||
       data == nullptr || output == nullptr) {
     return 0;
   }
-  size_t max_sz = ~size_t{0};
+  size_t max_sz = (~size_t{0}) >> 1;
   size_t bpp = bytes_per_channel * num_channels;
   size_t bytes_per_line = bpp * width;
   if (row_stride < bytes_per_line ||
@@ -3093,7 +3083,9 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
   for (int i = 0; i < options->num_additional_chunks; i++) {
     const FPNGEAdditionalChunk &chunk = options->additional_chunks[i];
     if ((chunk.data_size > 0 && chunk.data == nullptr) ||
-        !IsValidAdditionalChunkName(chunk.name)) {
+        !IsValidAdditionalChunkName(chunk.name) ||
+        (options->cicp_colorspace != FPNGE_CICP_NONE &&
+         memcmp(chunk.name, "cICP", 4) == 0)) {
       return 0;
     }
   }
@@ -3311,3 +3303,27 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
 }
 
 #endif // defined(FPNGE_SELF_INCLUDE) || !FPNGE_ENABLE_DYNAMIC_DISPATCH
+
+#ifndef FPNGE_SELF_INCLUDE
+extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
+                              const void *data, size_t width, size_t row_stride,
+                              size_t height, void *output, size_t output_size,
+                              const struct FPNGEOptions *options) {
+#if FPNGE_ENABLE_DYNAMIC_DISPATCH
+  static const EncodeImplFn impl = SelectEncodeImpl();
+#else
+  const auto impl = FPNGEEncodeImpl;
+#endif
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+  try {
+    return impl(bytes_per_channel, num_channels, data, width, row_stride,
+                height, output, output_size, options);
+  } catch (const std::bad_alloc &) {
+    return 0;
+  }
+#else
+  return impl(bytes_per_channel, num_channels, data, width, row_stride, height,
+              output, output_size, options);
+#endif
+}
+#endif

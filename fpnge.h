@@ -63,7 +63,13 @@ struct FPNGEOptions {
 #define FPNGE_COMPRESS_LEVEL_BEST 5
 static inline void FPNGEFillOptions(struct FPNGEOptions *options, int level,
                                     int cicp_colorspace) {
-  options->cicp_colorspace = (char)cicp_colorspace;
+  if (options == NULL) {
+    return;
+  }
+  options->cicp_colorspace =
+      (cicp_colorspace >= 0 && cicp_colorspace <= 127)
+          ? (char)cicp_colorspace
+          : (char)-1;
   options->huffman_sample = 1;
   options->num_additional_chunks = 0;
   options->additional_chunks = NULL;
@@ -117,9 +123,9 @@ static inline size_t FPNGEOutputAllocSize(size_t bytes_per_channel,
       height > (size_t)0x7FFFFFFFu) {
     return 0;
   }
-  size_t max_sz = ~(size_t)0;
+  size_t max_sz = (~(size_t)0) >> (sizeof(size_t) >= 8 ? 8 : 1);
   size_t bpp = bytes_per_channel * num_channels;
-  if (width > (max_sz - 2) / (2 * bpp)) {
+  if (width > (size_t)0x3FFFFFFFu / bpp || width > (max_sz - 2) / (2 * bpp)) {
     return 0;
   }
   size_t row_bound = 2 * bpp * width + 2;
