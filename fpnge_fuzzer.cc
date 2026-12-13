@@ -128,6 +128,209 @@ std::vector<uint8_t> ConvertToExpectedRgbOrder(
   return expected;
 }
 
+struct Xorshift32 {
+  uint32_t s;
+  explicit Xorshift32(uint32_t seed) : s(seed ? seed : 1u) {}
+  uint32_t Next() {
+    s ^= s << 13;
+    s ^= s >> 17;
+    s ^= s << 5;
+    return s;
+  }
+};
+
+void WriteSample(uint8_t *dst, uint16_t val, size_t bytes_per_channel,
+                 FPNGEByteOrder byte_order) {
+  if (bytes_per_channel == 1) {
+    dst[0] = static_cast<uint8_t>(val);
+    return;
+  }
+  bool little = (byte_order == FPNGE_ENDIAN_LITTLE);
+  if (byte_order == FPNGE_ENDIAN_NATIVE) {
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) &&                \
+    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    little = false;
+#else
+    little = true;
+#endif
+  }
+  if (little) {
+    dst[0] = static_cast<uint8_t>(val & 0xFFu);
+    dst[1] = static_cast<uint8_t>(val >> 8);
+  } else {
+    dst[0] = static_cast<uint8_t>(val >> 8);
+    dst[1] = static_cast<uint8_t>(val & 0xFFu);
+  }
+}
+
+void FillStructuredPixels(std::vector<uint8_t> &raw_pixels, size_t width,
+                          size_t height, size_t row_stride,
+                          size_t bytes_per_line, size_t bytes_per_channel,
+                          size_t num_channels, FPNGEByteOrder byte_order,
+                          uint8_t pattern_mode, bool tile_input,
+                          uint8_t fill_byte, uint32_t seed,
+                          const std::vector<uint8_t> &remaining,
+                          FuzzedDataProvider &fdp) {
+  Xorshift32 rng(seed);
+  const size_t bpp = bytes_per_channel * num_channels;
+
+  if (pattern_mode <= 1) {
+    // Raw fuzzed bytes (padded or tiled), preserving byte-level fuzz control.
+    if (!remaining.empty()) {
+      if (tile_input) {
+        for (size_t i = 0; i < raw_pixels.size(); ++i) {
+          raw_pixels[i] = remaining[i % remaining.size()];
+        }
+      } else {
+        std::memcpy(raw_pixels.data(), remaining.data(),
+                    std::min(remaining.size(), raw_pixels.size()));
+      }
+    } else if (tile_input) {
+      for (size_t i = 0; i < raw_pixels.size(); ++i) {
+        raw_pixels[i] = static_cast<uint8_t>(fill_byte + i * 37u);
+      }
+    }
+  } else if (pattern_mode <= 3) {
+    // 2D smooth gradients with bounded noise and occasional spikes to exercise
+    // all PNG predictors, row-to-row switching, 16-bit hi/lo structure, and
+    // full-256 SIMD-fast-path <-> scalar-fallback transitions.
+    uint16_t base[4], dx[4], dy[4];
+    const int32_t slope_range = (bytes_per_channel == 1) ? 32 : 512;
+    for (size_t c = 0; c < num_channels; ++c) {
+      base[c] = fdp.ConsumeIntegral<uint16_t>();
+      dx[c] = static_cast<uint16_t>(
+          fdp.ConsumeIntegralInRange<int32_t>(-slope_range, slope_range));
+      dy[c] = static_cast<uint16_t>(
+          fdp.ConsumeIntegralInRange<int32_t>(-slope_range, slope_range));
+    }
+    const unsigned noise_bits = fdp.ConsumeIntegralInRange<unsigned>(0, 5);
+    const uint32_t noise_mask = (1u << noise_bits) - 1u;
+    const uint32_t spike_mask =
+        (1u << fdp.ConsumeIntegralInRange<unsigned>(3, 9)) - 1u;
+    const size_t flip_y = height / 2;
+    for (size_t y = 0; y < height; ++y) {
+      uint8_t *row = raw_pixels.data() + y * row_stride;
+      const uint32_t ry = static_cast<uint32_t>(y >= flip_y ? y - flip_y : y);
+      for (size_t x = 0; x < width; ++x) {
+        uint8_t *px = row + x * bpp;
+        for (size_t c = 0; c < num_channels; ++c) {
+          uint32_t r = rng.Next();
+          const uint16_t cur_dy =
+              (y >= flip_y) ? static_cast<uint16_t>(0u - dy[c]) : dy[c];
+          uint32_t v = static_cast<uint32_t>(base[c]) +
+                       static_cast<uint32_t>(x) * dx[c] + ry * cur_dy;
+          v += (r & noise_mask);
+          if ((r & spike_mask) == 0) {
+            v += (r >> 16);
+          }
+          WriteSample(px + c * bytes_per_channel, static_cast<uint16_t>(v),
+                      bytes_per_channel, byte_order);
+        }
+      }
+    }
+  } else if (pattern_mode == 4) {
+    // Flat UI-like bands and rectangles with sharp edges to exercise long RLE
+    // zero runs, boundary lengths, and EncodeMixed transitions.
+    const size_t num_rects = fdp.ConsumeIntegralInRange<size_t>(1, 12);
+    for (size_t i = 0; i < num_rects; ++i) {
+      const size_t y0 = fdp.ConsumeIntegralInRange<size_t>(0, height - 1);
+      const size_t y1 = fdp.ConsumeIntegralInRange<size_t>(y0, height - 1);
+      const size_t x0 = fdp.ConsumeIntegralInRange<size_t>(0, width - 1);
+      const size_t x1 = fdp.ConsumeIntegralInRange<size_t>(x0, width - 1);
+      uint8_t color[8];
+      for (size_t b = 0; b < bpp; ++b) {
+        color[b] = fdp.ConsumeIntegral<uint8_t>();
+      }
+      const bool striped = fdp.ConsumeBool();
+      for (size_t y = y0; y <= y1; ++y) {
+        uint8_t *row = raw_pixels.data() + y * row_stride;
+        for (size_t x = x0; x <= x1; ++x) {
+          uint8_t *px = row + x * bpp;
+          if (striped && ((x ^ y) & 1u)) {
+            for (size_t b = 0; b < bpp; ++b) {
+              px[b] = static_cast<uint8_t>(color[b] ^ 0x5Au);
+            }
+          } else {
+            std::memcpy(px, color, bpp);
+          }
+        }
+      }
+    }
+  } else if (pattern_mode == 5) {
+    // Power-law / heavily skewed distribution across all 256 byte values to
+    // stress Package-Merge depth-14 length limiting.
+    const uint8_t shift = fdp.ConsumeIntegral<uint8_t>();
+    for (size_t y = 0; y < height; ++y) {
+      uint8_t *row = raw_pixels.data() + y * row_stride;
+      for (size_t i = 0; i < bytes_per_line; ++i) {
+        uint32_t r = rng.Next();
+        unsigned bucket = 0;
+        uint32_t t = r | (1u << 23);
+        while ((t & 1u) == 0) {
+          t >>= 1;
+          ++bucket;
+        }
+        unsigned bits = std::min<unsigned>(bucket, 8u);
+        uint32_t mask = (bits == 8u) ? 0xFFu : ((1u << bits) - 1u);
+        uint8_t delta = static_cast<uint8_t>((r >> 16) & mask);
+        row[i] = static_cast<uint8_t>((r & (1u << 31)) ? (shift - delta)
+                                                       : (shift + delta));
+      }
+    }
+  } else if (pattern_mode == 6) {
+    // High-entropy or half-compressible / half-incompressible regions to
+    // trigger single-block and multi-block stored-block fallbacks.
+    const size_t split = tile_input ? (height / 2) : 0;
+    const bool random_first = (fill_byte & 1u) != 0;
+    const size_t y_lo = (tile_input && !random_first) ? split : 0;
+    const size_t y_hi = (tile_input && random_first) ? split : height;
+    for (size_t y = y_lo; y < y_hi; ++y) {
+      uint8_t *row = raw_pixels.data() + y * row_stride;
+      for (size_t i = 0; i < bytes_per_line; ++i) {
+        row[i] = static_cast<uint8_t>(rng.Next());
+      }
+    }
+  } else {
+    // Row-by-row mixed modes (flat, horizontal ramp, vertical repeat, noise)
+    // to exercise aggressive predictor switching across rows.
+    for (size_t y = 0; y < height; ++y) {
+      uint8_t *row = raw_pixels.data() + y * row_stride;
+      const uint32_t mode = rng.Next() & 3u;
+      if (mode == 0) {
+        std::memset(row, static_cast<int>(rng.Next() & 0xFFu), bytes_per_line);
+      } else if (mode == 1) {
+        uint8_t v = static_cast<uint8_t>(rng.Next());
+        uint8_t step = static_cast<uint8_t>((rng.Next() & 7u) + 1u);
+        for (size_t i = 0; i < bytes_per_line; ++i) {
+          row[i] = static_cast<uint8_t>(v + i * step);
+        }
+      } else if (mode == 2 && y > 0) {
+        std::memcpy(row, raw_pixels.data() + (y - 1) * row_stride,
+                    bytes_per_line);
+        if (bytes_per_line > 0) {
+          row[rng.Next() % bytes_per_line] ^=
+              static_cast<uint8_t>(rng.Next() | 1u);
+        }
+      } else {
+        for (size_t i = 0; i < bytes_per_line; ++i) {
+          row[i] = static_cast<uint8_t>(rng.Next());
+        }
+      }
+    }
+  }
+
+  // Poison inter-row stride padding so any over-read past bytes_per_line
+  // corrupts encoded pixels and is caught by round-trip verification.
+  if (row_stride > bytes_per_line) {
+    for (size_t y = 0; y + 1 < height; ++y) {
+      uint8_t *pad = raw_pixels.data() + y * row_stride + bytes_per_line;
+      for (size_t i = 0; i < row_stride - bytes_per_line; ++i) {
+        pad[i] = static_cast<uint8_t>(0xA5u ^ (y * 31u) ^ (i * 17u));
+      }
+    }
+  }
+}
+
 } // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
@@ -143,39 +346,55 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
       ((flags >> 5) & 1u) ? FPNGE_CICP_PQ : FPNGE_CICP_NONE;
   const int predictor =
       static_cast<int>(((flags >> 6) & 7u) % (FPNGE_PREDICTOR_STORED + 1));
-  const size_t num_chunks = (flags >> 9) & 3u;
-  const bool null_empty_chunk_ptr = ((flags >> 11) & 1u) != 0;
-  const bool tile_input = ((flags >> 12) & 1u) != 0;
-  const size_t size_mode = (flags >> 13) & 15u;
-  const int huffman_sample = static_cast<int>((flags >> 17) & 127u);
-  const uint8_t fill_byte = static_cast<uint8_t>((flags >> 24) & 0xFFu);
-  const bool full_huffman = fdp.ConsumeBool();
+  const bool full_huffman = ((flags >> 9) & 1u) != 0;
   const FPNGEByteOrder byte_order = static_cast<FPNGEByteOrder>(
-      fdp.ConsumeIntegralInRange<int>(FPNGE_ENDIAN_BIG, FPNGE_ENDIAN_NATIVE));
+      ((flags >> 10) & 3u) % (FPNGE_ENDIAN_NATIVE + 1));
+  const uint8_t pattern_mode = static_cast<uint8_t>((flags >> 12) & 7u);
+  const size_t size_mode = (flags >> 15) & 15u;
+  const size_t num_chunks = (flags >> 19) & 3u;
+  const bool tile_input = ((flags >> 21) & 1u) != 0;
+  const bool null_empty_chunk_ptr = ((flags >> 22) & 1u) != 0;
+  const int huffman_sample = static_cast<int>((flags >> 23) & 127u);
+  const uint8_t fill_byte = fdp.ConsumeIntegral<uint8_t>();
 
   size_t width = 1;
   size_t height = 1;
   bool is_multiblock = false;
-  if (size_mode < 14) {
+  const size_t bpp = num_channels * bytes_per_channel;
+  if (size_mode < 8) {
     width = fdp.ConsumeIntegralInRange<size_t>(1, 32);
     height = fdp.ConsumeIntegralInRange<size_t>(1, 16);
-  } else if (size_mode == 14) {
-    width = fdp.ConsumeIntegralInRange<size_t>(1, 4096);
+  } else if (size_mode < 12) {
+    // Routinely cross 16/32/64-byte SIMD chunks and the zero_copy threshold.
+    width = fdp.ConsumeIntegralInRange<size_t>(1, 160);
+    height = fdp.ConsumeIntegralInRange<size_t>(1, 32);
+  } else if (size_mode == 12) {
+    width = fdp.ConsumeIntegralInRange<size_t>(1, 1024);
+    height = fdp.ConsumeIntegralInRange<size_t>(1, 8);
+  } else if (size_mode == 13) {
+    // Cross the 4096-byte kZeroRow/stack_pdata threshold for all bpp values.
+    const size_t base_w = (4096 + bpp - 1) / bpp;
+    const size_t min_w = (base_w > 16) ? (base_w - 16) : 1;
+    width = fdp.ConsumeIntegralInRange<size_t>(min_w, base_w + 128);
     height = fdp.ConsumeIntegralInRange<size_t>(1, 4);
-  } else if (fdp.ConsumeIntegralInRange<uint8_t>(0, 15) == 0) {
+  } else if (size_mode == 14) {
+    width = fdp.ConsumeIntegralInRange<size_t>(1, 16);
+    height = fdp.ConsumeIntegralInRange<size_t>(1, 1024);
+  } else if (fdp.ConsumeIntegralInRange<uint8_t>(0, 7) == 0) {
     // Occasionally exceed the 4 MiB / height >= 256 multi-block DEFLATE
     // threshold, including mixed compressible/incompressible halves.
     is_multiblock = true;
-    const size_t bpp = num_channels * bytes_per_channel;
     width = (16384 + bpp - 1) / bpp + fdp.ConsumeIntegralInRange<size_t>(0, 16);
     height = fdp.ConsumeIntegralInRange<size_t>(256, 264);
   } else {
-    width = fdp.ConsumeIntegralInRange<size_t>(1, 8);
-    height = fdp.ConsumeIntegralInRange<size_t>(1, 2048);
+    // Medium-large 2D images with rich histograms (fast to decode, stresses
+    // Package-Merge depth limiting and sampling).
+    width = fdp.ConsumeIntegralInRange<size_t>(64, 256);
+    height = fdp.ConsumeIntegralInRange<size_t>(32, 128);
   }
 
   const size_t bytes_per_line = width * num_channels * bytes_per_channel;
-  const size_t extra_stride = fdp.ConsumeIntegralInRange<size_t>(0, 32);
+  const size_t extra_stride = fdp.ConsumeIntegralInRange<size_t>(0, 64);
   const size_t row_stride = bytes_per_line + extra_stride;
 
   FPNGEOptions options;
@@ -236,40 +455,20 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   }
 
   const size_t input_size = (height - 1) * row_stride + bytes_per_line;
-  const std::vector<uint8_t> remaining = fdp.ConsumeRemainingBytes<uint8_t>();
+  const uint32_t pixel_seed =
+      fdp.ConsumeIntegral<uint32_t>() ^ (flags * 0x9E3779B9u);
+  const uint8_t effective_mode = (is_multiblock && tile_input) ? 6 : pattern_mode;
+  const std::vector<uint8_t> remaining =
+      (effective_mode <= 1) ? fdp.ConsumeRemainingBytes<uint8_t>()
+                            : std::vector<uint8_t>{};
 
+  const FPNGEByteOrder effective_byte_order =
+      !use_default_options ? byte_order : FPNGE_ENDIAN_BIG;
   std::vector<uint8_t> raw_pixels(input_size, fill_byte);
-  if (is_multiblock && tile_input) {
-    // Mix compressible and incompressible halves to exercise dynamic<->stored
-    // multi-block transitions.
-    const size_t split = (height / 2) * row_stride;
-    const bool random_first = (fill_byte & 1u) != 0;
-    const size_t lo = random_first ? 0 : split;
-    const size_t hi = random_first ? split : input_size;
-    uint32_t rng = 0x9E3779B9u ^ static_cast<uint32_t>(flags);
-    if (rng == 0) {
-      rng = 1;
-    }
-    for (size_t i = lo; i < hi; ++i) {
-      rng ^= rng << 13;
-      rng ^= rng >> 17;
-      rng ^= rng << 5;
-      raw_pixels[i] = static_cast<uint8_t>(rng);
-    }
-  } else if (!remaining.empty()) {
-    if (tile_input) {
-      for (size_t i = 0; i < raw_pixels.size(); ++i) {
-        raw_pixels[i] = remaining[i % remaining.size()];
-      }
-    } else {
-      std::memcpy(raw_pixels.data(), remaining.data(),
-                  std::min(remaining.size(), raw_pixels.size()));
-    }
-  } else if (tile_input) {
-    for (size_t i = 0; i < raw_pixels.size(); ++i) {
-      raw_pixels[i] = static_cast<uint8_t>(fill_byte + i * 37u);
-    }
-  }
+  FillStructuredPixels(raw_pixels, width, height, row_stride, bytes_per_line,
+                       bytes_per_channel, num_channels, effective_byte_order,
+                       effective_mode, tile_input, fill_byte, pixel_seed,
+                       remaining, fdp);
 
   const size_t alloc_size = FPNGEOutputAllocSize(
       bytes_per_channel, num_channels, width, height,
@@ -293,6 +492,13 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                     row_stride, height, output.data(), output.size(),
                     &bad_fh) != 0) {
       FAIL("FPNGEEncode accepted invalid full_huffman value 2");
+    }
+    FPNGEOptions bad_pred = options;
+    bad_pred.predictor = FPNGE_PREDICTOR_STORED + 1;
+    if (FPNGEEncode(bytes_per_channel, num_channels, raw_pixels.data(), width,
+                    row_stride, height, output.data(), output.size(),
+                    &bad_pred) != 0) {
+      FAIL("FPNGEEncode accepted invalid predictor value");
     }
   }
   if (FPNGEEncode(bytes_per_channel, num_channels, raw_pixels.data(), 0,
