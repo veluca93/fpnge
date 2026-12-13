@@ -278,13 +278,26 @@ void FillStructuredPixels(std::vector<uint8_t> &raw_pixels, size_t width,
       }
     }
   } else if (pattern_mode == 6) {
-    // High-entropy or half-compressible / half-incompressible regions to
-    // trigger single-block and multi-block stored-block fallbacks.
-    const size_t split = tile_input ? (height / 2) : 0;
-    const bool random_first = (fill_byte & 1u) != 0;
-    const size_t y_lo = (tile_input && !random_first) ? split : 0;
-    const size_t y_hi = (tile_input && random_first) ? split : height;
-    for (size_t y = y_lo; y < y_hi; ++y) {
+    // High-entropy or mixed compressible/incompressible regions to trigger
+    // single-block and multi-block stored-block fallbacks (including 3-block
+    // Huffman->Stored->Huffman and Stored->Huffman->Stored).
+    const unsigned layout = tile_input ? (fill_byte & 3u) : 4u;
+    const size_t t1 = height / 3;
+    const size_t t2 = (height * 2) / 3;
+    for (size_t y = 0; y < height; ++y) {
+      bool is_random = true;
+      if (layout == 0) {
+        is_random = (y >= height / 2);
+      } else if (layout == 1) {
+        is_random = (y < height / 2);
+      } else if (layout == 2) {
+        is_random = (y >= t1 && y < t2);
+      } else if (layout == 3) {
+        is_random = (y < t1 || y >= t2);
+      }
+      if (!is_random) {
+        continue;
+      }
       uint8_t *row = raw_pixels.data() + y * row_stride;
       for (size_t i = 0; i < bytes_per_line; ++i) {
         row[i] = static_cast<uint8_t>(rng.Next());
@@ -382,10 +395,11 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     height = fdp.ConsumeIntegralInRange<size_t>(1, 1024);
   } else if (fdp.ConsumeIntegralInRange<uint8_t>(0, 7) == 0) {
     // Occasionally exceed the 4 MiB / height >= 256 multi-block DEFLATE
-    // threshold, including mixed compressible/incompressible halves.
+    // threshold (up to ~6.5 MiB / 3 blocks), including mixed
+    // compressible/incompressible regions.
     is_multiblock = true;
     width = (16384 + bpp - 1) / bpp + fdp.ConsumeIntegralInRange<size_t>(0, 16);
-    height = fdp.ConsumeIntegralInRange<size_t>(256, 264);
+    height = fdp.ConsumeIntegralInRange<size_t>(256, 400);
   } else {
     // Medium-large 2D images with rich histograms (fast to decode, stresses
     // Package-Merge depth limiting and sampling).
@@ -486,20 +500,49 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     }
   }
   if (!use_default_options) {
-    FPNGEOptions bad_fh = options;
-    bad_fh.full_huffman = 2;
-    if (FPNGEEncode(bytes_per_channel, num_channels, raw_pixels.data(), width,
-                    row_stride, height, output.data(), output.size(),
-                    &bad_fh) != 0) {
-      FAIL("FPNGEEncode accepted invalid full_huffman value 2");
-    }
-    FPNGEOptions bad_pred = options;
-    bad_pred.predictor = FPNGE_PREDICTOR_STORED + 1;
-    if (FPNGEEncode(bytes_per_channel, num_channels, raw_pixels.data(), width,
-                    row_stride, height, output.data(), output.size(),
-                    &bad_pred) != 0) {
-      FAIL("FPNGEEncode accepted invalid predictor value");
-    }
+    auto expect_reject = [&](const FPNGEOptions &bad_opt, const char *label) {
+      if (FPNGEEncode(bytes_per_channel, num_channels, raw_pixels.data(), width,
+                      row_stride, height, output.data(), output.size(),
+                      &bad_opt) != 0) {
+        FAIL("FPNGEEncode accepted invalid %s", label);
+      }
+    };
+    FPNGEOptions bad = options;
+    bad.full_huffman = 2;
+    expect_reject(bad, "full_huffman");
+    bad = options;
+    bad.predictor = FPNGE_PREDICTOR_STORED + 1;
+    expect_reject(bad, "predictor");
+    bad = options;
+    bad.byte_order = FPNGE_ENDIAN_NATIVE + 1;
+    expect_reject(bad, "byte_order");
+    bad = options;
+    bad.channel_order = 2;
+    expect_reject(bad, "channel_order");
+    bad = options;
+    bad.huffman_sample = -1;
+    expect_reject(bad, "huffman_sample");
+    bad = options;
+    bad.cicp_colorspace = 2;
+    expect_reject(bad, "cicp_colorspace");
+    const FPNGEAdditionalChunk bad_chunks[2] = {
+        {{'1', '2', '3', '4'}, nullptr, 0},
+        {{'I', 'H', 'D', 'R'}, nullptr, 0},
+    };
+    bad = options;
+    bad.num_additional_chunks = 1;
+    bad.additional_chunks = &bad_chunks[fill_byte & 1u];
+    expect_reject(bad, "additional chunk name");
+  }
+  if (FPNGEOutputAllocSize(3, num_channels, width, height, nullptr) != 0 ||
+      FPNGEOutputAllocSize(bytes_per_channel, 5, width, height, nullptr) != 0 ||
+      FPNGEOutputAllocSize(bytes_per_channel, num_channels, 0, height,
+                           nullptr) != 0 ||
+      FPNGEOutputAllocSize(bytes_per_channel, num_channels,
+                           size_t{0x80000000u}, 1, nullptr) != 0 ||
+      FPNGEOutputAllocSize(2, 4, size_t{0x7FFFFFFFu}, size_t{0x7FFFFFFFu},
+                           nullptr) != 0) {
+    FAIL("FPNGEOutputAllocSize accepted invalid or overflowing parameters");
   }
   if (FPNGEEncode(bytes_per_channel, num_channels, raw_pixels.data(), 0,
                   row_stride, height, output.data(), output.size(),
