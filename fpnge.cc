@@ -19,13 +19,12 @@
 #include <array>
 #include <assert.h>
 #include <cstddef>
-#include <new>
+#include <memory>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <utility>
-#include <vector>
 
 #if defined(_MSC_VER) && !defined(__clang__)
 #define FORCE_INLINE_LAMBDA
@@ -138,6 +137,918 @@
 #else
 #define FPNGE_ENABLE_DYNAMIC_DISPATCH 0
 #endif
+
+namespace {
+
+struct FreeDeleter {
+  void operator()(void *p) const { std::free(p); }
+};
+
+alignas(16) constexpr uint8_t kBitReverseNibbleLookup[16] = {
+    0b0000, 0b1000, 0b0100, 0b1100, 0b0010, 0b1010, 0b0110, 0b1110,
+    0b0001, 0b1001, 0b0101, 0b1101, 0b0011, 0b1011, 0b0111, 0b1111,
+};
+
+static constexpr uint8_t kLZ77NBits[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1,
+                                           1, 1, 2, 2, 2, 2, 3, 3, 3, 3,
+                                           4, 4, 4, 4, 5, 5, 5, 5, 0};
+
+static constexpr uint16_t kLZ77Base[29] = {
+    3,  4,  5,  6,  7,  8,  9,  10, 11,  13,  15,  17,  19,  23, 27,
+    31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+
+static constexpr uint16_t kLZ77Sym[259] = {
+    0,   0,   0,   257, 258, 259, 260, 261, 262, 263, 264, 265, 265, 266, 266,
+    267, 267, 268, 268, 269, 269, 269, 269, 270, 270, 270, 270, 271, 271, 271,
+    271, 272, 272, 272, 272, 273, 273, 273, 273, 273, 273, 273, 273, 274, 274,
+    274, 274, 274, 274, 274, 274, 275, 275, 275, 275, 275, 275, 275, 275, 276,
+    276, 276, 276, 276, 276, 276, 276, 277, 277, 277, 277, 277, 277, 277, 277,
+    277, 277, 277, 277, 277, 277, 277, 277, 278, 278, 278, 278, 278, 278, 278,
+    278, 278, 278, 278, 278, 278, 278, 278, 278, 279, 279, 279, 279, 279, 279,
+    279, 279, 279, 279, 279, 279, 279, 279, 279, 279, 280, 280, 280, 280, 280,
+    280, 280, 280, 280, 280, 280, 280, 280, 280, 280, 280, 281, 281, 281, 281,
+    281, 281, 281, 281, 281, 281, 281, 281, 281, 281, 281, 281, 281, 281, 281,
+    281, 281, 281, 281, 281, 281, 281, 281, 281, 281, 281, 281, 281, 282, 282,
+    282, 282, 282, 282, 282, 282, 282, 282, 282, 282, 282, 282, 282, 282, 282,
+    282, 282, 282, 282, 282, 282, 282, 282, 282, 282, 282, 282, 282, 282, 282,
+    283, 283, 283, 283, 283, 283, 283, 283, 283, 283, 283, 283, 283, 283, 283,
+    283, 283, 283, 283, 283, 283, 283, 283, 283, 283, 283, 283, 283, 283, 283,
+    283, 283, 284, 284, 284, 284, 284, 284, 284, 284, 284, 284, 284, 284, 284,
+    284, 284, 284, 284, 284, 284, 284, 284, 284, 284, 284, 284, 284, 284, 284,
+    284, 284, 284, 285,
+};
+
+static uint16_t BitReverse(size_t nbits, uint16_t bits) {
+  uint16_t rev16 = (kBitReverseNibbleLookup[bits & 0xF] << 12) |
+                   (kBitReverseNibbleLookup[(bits >> 4) & 0xF] << 8) |
+                   (kBitReverseNibbleLookup[(bits >> 8) & 0xF] << 4) |
+                   (kBitReverseNibbleLookup[bits >> 12]);
+  return rev16 >> (16 - nbits);
+}
+
+static constexpr uint64_t kBaselineData[] = {
+    113, 54, 28, 18, 12, 9, 7, 6, 5, 4, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 1,
+    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1,   1,  1,  1,  1,  1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 4, 5, 6, 7, 9,
+    12,  18, 29, 54, 1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1,
+};
+static_assert(sizeof(kBaselineData) / sizeof(kBaselineData[0]) == 286,
+              "kBaselineData must have 286 entries");
+
+static void ComputeCanonicalCode(const uint8_t *nbits, uint16_t *bits,
+                                 size_t n = 286) {
+  uint16_t code_length_counts[16] = {};
+  for (size_t i = 0; i < n; i++) {
+    code_length_counts[nbits[i]]++;
+  }
+  code_length_counts[0] = 0;
+  uint16_t next_code[16] = {};
+  uint16_t code = 0;
+  for (size_t i = 1; i < 16; i++) {
+    code = static_cast<uint16_t>((code + code_length_counts[i - 1]) << 1);
+    next_code[i] = code;
+  }
+  for (size_t i = 0; i < n; i++) {
+    bits[i] = nbits[i] ? BitReverse(nbits[i], next_code[nbits[i]]++) : 0;
+  }
+}
+
+struct PmLeaf {
+  uint64_t w;
+  uint16_t sym;
+  bool operator<(const PmLeaf &o) const {
+    return w != o.w ? w < o.w : sym < o.sym;
+  }
+};
+
+struct PackageMergeScratch {
+  static constexpr size_t kMaxSyms = 286;
+  static constexpr size_t kMaxList = 2 * kMaxSyms;
+  PmLeaf leaves[kMaxSyms];
+  uint64_t w_buf[2][kMaxList];
+  uint16_t leaf_prefix[15][kMaxList];
+};
+
+// Exact length-limited Huffman code lengths via Moffat & Katajainen's
+// prefix-count Package-Merge (globally optimal for max_len <= 15).
+static void ComputeCodeLengthsLimited(const uint64_t *freqs, size_t n,
+                                      size_t max_len, uint8_t *nbits,
+                                      PackageMergeScratch &pm) {
+  assert(n >= 1 && n <= PackageMergeScratch::kMaxSyms && max_len >= 1 &&
+         max_len <= 15);
+  std::fill(nbits, nbits + n, 0);
+  PmLeaf *leaves = pm.leaves;
+  size_t k = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (freqs[i] > 0) {
+      leaves[k++] = {freqs[i], static_cast<uint16_t>(i)};
+    }
+  }
+  assert(k <= (size_t(1) << max_len));
+  if (k <= 1) {
+    nbits[k ? leaves[0].sym : 0] = 1;
+    return;
+  }
+  std::sort(leaves, leaves + k);
+
+  size_t prev_len = 0;
+  for (size_t lvl = 0; lvl < max_len; lvl++) {
+    const uint64_t *prev_w = pm.w_buf[(lvl + 1) & 1];
+    uint64_t *cur_w = pm.w_buf[lvl & 1];
+    const size_t num_pkgs = prev_len / 2;
+    size_t a = 0, b = 0, m = 0;
+    pm.leaf_prefix[lvl][0] = 0;
+    while (a < k || b < num_pkgs) {
+      uint64_t pw = (b < num_pkgs) ? (prev_w[2 * b] + prev_w[2 * b + 1]) : 0;
+      if (b >= num_pkgs || (a < k && leaves[a].w <= pw)) {
+        cur_w[m] = leaves[a].w;
+        a++;
+      } else {
+        cur_w[m] = pw;
+        b++;
+      }
+      m++;
+      pm.leaf_prefix[lvl][m] = static_cast<uint16_t>(a);
+    }
+    prev_len = m;
+  }
+
+  size_t take = 2 * k - 2;
+  assert(take <= prev_len);
+  for (size_t lvl = max_len; lvl-- > 0;) {
+    size_t a = pm.leaf_prefix[lvl][take];
+    for (size_t i = 0; i < a; i++) {
+      nbits[leaves[i].sym]++;
+    }
+    take = 2 * (take - a);
+  }
+  assert(take == 0);
+#ifndef NDEBUG
+  uint32_t kraft = 0;
+  for (size_t i = 0; i < k; i++) {
+    uint8_t d = nbits[leaves[i].sym];
+    assert(d >= 1 && d <= max_len);
+    kraft += uint32_t(1) << (max_len - d);
+  }
+  assert(kraft == (uint32_t(1) << max_len));
+#endif
+}
+
+struct HuffmanTable {
+  static constexpr size_t kDpBufElems = 34 * 242;
+
+  uint8_t nbits[286];
+  uint16_t end_bits;
+
+  alignas(16) uint8_t approx_nbits[16];
+
+  alignas(16) uint8_t first16_nbits[16];
+  alignas(16) uint8_t first16_bits[16];
+
+  alignas(16) uint8_t last16_nbits_rev[16];
+  alignas(16) uint8_t last16_bits_rev[16];
+
+  alignas(64) uint8_t short_nbits_lut[64];
+  alignas(64) uint8_t short_bits_lut[64];
+
+  alignas(16) uint8_t mid_lowbits[16];
+  alignas(16) uint8_t mid_nibble_lo[16];
+  alignas(16) uint8_t mid_nibble_hi[16];
+  uint8_t mid_nbits;
+
+  uint32_t lz77_length_nbits[259];
+  uint32_t lz77_length_bits[259];
+
+  template <typename T>
+  static void RunCodeLengthsDP(const uint64_t *freqs, size_t n,
+                               const uint8_t *min_limit,
+                               const uint8_t *max_limit, size_t precision,
+                               size_t max_off, uint64_t freqsum, uint8_t *nbits,
+                               T *dynp, uint64_t mid_and_tail_freq = 0,
+                               uint8_t *mid_nbits_out = nullptr) {
+    const size_t stride = max_off + 1;
+    const T infty = static_cast<T>(freqsum * precision);
+    std::fill(dynp, dynp + stride * (n + 1), infty);
+    dynp[0] = 0;
+    for (size_t sym = 0; sym < n; sym++) {
+      const T *prev_row = dynp + sym * stride;
+      T *cur_row = dynp + (sym + 1) * stride;
+      const T f = static_cast<T>(freqs[sym]);
+      for (size_t bits = min_limit[sym]; bits <= max_limit[sym]; bits++) {
+        const size_t off_delta = size_t(1) << (precision - bits);
+        const T add = f * static_cast<T>(bits);
+        for (size_t off = 0; off + off_delta <= max_off; off++) {
+          T cand = prev_row[off] + add;
+          if (cand < cur_row[off + off_delta]) {
+            cur_row[off + off_delta] = cand;
+          }
+        }
+      }
+    }
+
+    size_t sym = n;
+    size_t off = max_off;
+    if (mid_nbits_out != nullptr) {
+      uint8_t best_mid = 12;
+      uint64_t best_cost = ~uint64_t{0};
+      for (uint8_t m = 9; m <= 12; m++) {
+        // Reserve 2^(12 - m) of 256 Kraft slots for the tail so the canonical
+        // mid-code start is always 16-aligned (avoiding any mid_offset).
+        size_t tail_slots = size_t(1) << (12 - m);
+        size_t cand_off = 256 - tail_slots - (size_t(224) >> (m - 8));
+        uint64_t cost = static_cast<uint64_t>(dynp[n * stride + cand_off]) +
+                        mid_and_tail_freq * m;
+        if (cost < best_cost) {
+          best_cost = cost;
+          best_mid = m;
+          off = cand_off;
+        }
+      }
+      *mid_nbits_out = best_mid;
+    }
+    while (sym-- > 0) {
+      assert(off > 0);
+      const T *prev_row = dynp + sym * stride;
+      const T cur_val = dynp[(sym + 1) * stride + off];
+      const T f = static_cast<T>(freqs[sym]);
+      for (size_t bits = min_limit[sym]; bits <= max_limit[sym]; bits++) {
+        const size_t off_delta = size_t(1) << (precision - bits);
+        if (off_delta <= off &&
+            cur_val == prev_row[off - off_delta] + f * static_cast<T>(bits)) {
+          off -= off_delta;
+          nbits[sym] = bits;
+          break;
+        }
+      }
+    }
+  }
+
+  // Computes nbits[i] for i < n, subject to min_limit[i] <= nbits[i] <=
+  // max_limit[i], minimizing sum(nbits[i] * freqs[i]). Returns false on OOM.
+  static bool ComputeCodeLengths(const uint64_t *freqs, size_t n,
+                                 uint8_t *min_limit, uint8_t *max_limit,
+                                 uint8_t *nbits, uint32_t *dp_buf,
+                                 size_t target_slots = 0,
+                                 uint64_t mid_and_tail_freq = 0,
+                                 uint8_t *mid_nbits_out = nullptr) {
+    size_t precision = 0;
+    uint64_t freqsum = 0;
+    for (size_t i = 0; i < n; i++) {
+      assert(freqs[i] != 0);
+      freqsum += freqs[i];
+      if (min_limit[i] < 1)
+        min_limit[i] = 1;
+      assert(min_limit[i] <= max_limit[i]);
+      precision = std::max<size_t>(max_limit[i], precision);
+    }
+    const size_t max_off =
+        target_slots ? target_slots : (size_t(1) << precision);
+    const size_t total_elems = (max_off + 1) * (n + 1);
+    if (total_elems <= kDpBufElems && precision > 0 &&
+        freqsum < (uint64_t(1) << 31) / precision) {
+      RunCodeLengthsDP(freqs, n, min_limit, max_limit, precision, max_off,
+                       freqsum, nbits, dp_buf, mid_and_tail_freq,
+                       mid_nbits_out);
+      return true;
+    }
+    std::unique_ptr<void, FreeDeleter> heap_dp(
+        std::malloc(total_elems * sizeof(uint64_t)));
+    if (!heap_dp) {
+      return false;
+    }
+    RunCodeLengthsDP(freqs, n, min_limit, max_limit, precision, max_off,
+                     freqsum, nbits, static_cast<uint64_t *>(heap_dp.get()),
+                     mid_and_tail_freq, mid_nbits_out);
+    return true;
+  }
+
+  bool ComputeNBits(const uint64_t *collected_data, uint64_t *data,
+                    uint32_t *dp_buf) {
+    for (size_t i = 0; i < 286; i++) {
+      data[i] = collected_data[i] + kBaselineData[i];
+    }
+
+    // Solve DP once over up to 241 Kraft slots for the 33 free symbols,
+    // then select m in {9..12} minimizing cost over remaining free/mid/tail
+    // slots.
+    uint64_t free_data[33];
+    uint8_t free_min[33] = {};
+    uint8_t free_max[33];
+    for (size_t i = 0; i < 33; i++) {
+      free_max[i] = 8;
+    }
+    for (size_t i = 0; i < 16; i++) {
+      free_data[i] = data[i];
+    }
+    for (size_t j = 0; j < 16; j++) {
+      free_data[16 + j] = data[240 + j];
+    }
+    free_data[32] = data[285];
+
+    uint64_t mid_and_tail_freq = 0;
+    for (size_t i = 16; i < 240; i++) {
+      mid_and_tail_freq += data[i];
+    }
+    for (size_t i = 256; i < 285; i++) {
+      mid_and_tail_freq += data[i];
+    }
+
+    uint8_t free_nbits[33] = {};
+    uint8_t chosen_mid_nbits = 12;
+    if (!ComputeCodeLengths(free_data, 33, free_min, free_max, free_nbits,
+                            dp_buf, 256 - 15, mid_and_tail_freq,
+                            &chosen_mid_nbits)) {
+      return false;
+    }
+
+    // Compute "extra" code lengths for symbols >= 256, except 285.
+    // Allocating 2^(12 - chosen_mid_nbits) out of 256 Kraft slots
+    // (tail_base = chosen_mid_nbits - 4) keeps the canonical start code for
+    // mid symbols 16-aligned (mid_offset == 0).
+    uint8_t tail_nbits[29] = {};
+    uint8_t tail_min_limit[29] = {};
+    uint8_t tail_max_limit[29] = {};
+    for (size_t i = 0; i < 29; i++) {
+      tail_min_limit[i] = 4;
+      tail_max_limit[i] = 7;
+    }
+    if (!ComputeCodeLengths(data + 256, 29, tail_min_limit, tail_max_limit,
+                            tail_nbits, dp_buf)) {
+      return false;
+    }
+
+    for (size_t i = 0; i < 16; i++) {
+      nbits[i] = free_nbits[i];
+    }
+    for (size_t i = 16; i < 240; i++) {
+      nbits[i] = chosen_mid_nbits;
+    }
+    for (size_t i = 0; i < 16; i++) {
+      nbits[240 + i] = free_nbits[16 + i];
+    }
+    uint8_t tail_base = chosen_mid_nbits - 4;
+    for (size_t i = 0; i < 29; i++) {
+      nbits[256 + i] = tail_base + tail_nbits[i];
+    }
+    nbits[285] = free_nbits[32];
+    return true;
+  }
+
+  void FillNBits() {
+    mid_nbits = nbits[16];
+    assert(mid_nbits >= 9 && mid_nbits <= 12);
+    for (size_t i = 16; i < 240; i++) {
+      assert(nbits[i] == mid_nbits);
+    }
+    memset(short_nbits_lut, 0, sizeof(short_nbits_lut));
+    for (size_t i = 0; i < 16; i++) {
+      first16_nbits[i] = nbits[i];
+      last16_nbits_rev[i] = nbits[255 - i];
+      short_nbits_lut[i] = nbits[240 + i];
+      short_nbits_lut[16 + i] = nbits[i];
+    }
+    memset(lz77_length_nbits, 0, sizeof(lz77_length_nbits));
+    for (size_t i = 0; i < 29; i++) {
+      for (size_t j = 0; j < (1U << kLZ77NBits[i]); j++) {
+        lz77_length_nbits[kLZ77Base[i] + j] = nbits[257 + i] + kLZ77NBits[i];
+      }
+    }
+
+    approx_nbits[0] =
+        (nbits[0] <= 2)
+            ? static_cast<uint8_t>(std::max<int>(1, 2 * nbits[0] - 2))
+            : static_cast<uint8_t>(2 * nbits[0]);
+    for (size_t i = 1; i < 15; i++) {
+      approx_nbits[i] = nbits[i] + nbits[256 - i];
+    }
+    approx_nbits[15] = static_cast<uint8_t>(2 * mid_nbits);
+  }
+
+  void FillBits() {
+    uint16_t bits[286];
+    ComputeCanonicalCode(nbits, bits);
+    memset(short_bits_lut, 0, sizeof(short_bits_lut));
+    for (size_t i = 0; i < 16; i++) {
+      first16_bits[i] = bits[i];
+      last16_bits_rev[i] = bits[255 - i];
+      short_bits_lut[i] = bits[240 + i];
+      short_bits_lut[16 + i] = bits[i];
+    }
+    assert((BitReverse(mid_nbits, bits[16]) & 15) == 0);
+    memset(mid_lowbits, 0, sizeof(mid_lowbits));
+    const uint16_t low_mask = (1U << (mid_nbits - 4)) - 1;
+    for (size_t i = 16; i < 240; i++) {
+      mid_lowbits[i >> 4] = static_cast<uint8_t>(bits[i] & low_mask);
+    }
+    for (size_t j = 0; j < 16; j++) {
+      uint16_t rev =
+          static_cast<uint16_t>(kBitReverseNibbleLookup[j]) << (mid_nbits - 4);
+      mid_nibble_lo[j] = static_cast<uint8_t>(rev & 0xFF);
+      mid_nibble_hi[j] = static_cast<uint8_t>(rev >> 8);
+    }
+#ifndef NDEBUG
+    for (size_t i = 16; i < 240; i++) {
+      uint8_t lo = mid_lowbits[i >> 4] | mid_nibble_lo[i & 15];
+      uint8_t hi = mid_nibble_hi[i & 15];
+      assert((uint16_t(lo) | (uint16_t(hi) << 8)) == bits[i]);
+    }
+#endif
+    end_bits = bits[256];
+    memset(lz77_length_bits, 0, sizeof(lz77_length_bits));
+    for (size_t i = 0; i < 29; i++) {
+      for (size_t j = 0; j < (1U << kLZ77NBits[i]); j++) {
+        lz77_length_bits[kLZ77Base[i] + j] =
+            bits[257 + i] | (j << nbits[257 + i]);
+      }
+    }
+  }
+
+  bool Init(const uint64_t *collected_data, uint64_t *huff_data,
+            uint32_t *dp_buf) {
+    if (!ComputeNBits(collected_data, huff_data, dp_buf)) {
+      return false;
+    }
+    FillNBits();
+    FillBits();
+    return true;
+  }
+};
+
+struct FullHuffmanTable {
+  alignas(64) uint8_t nbits[286];
+  alignas(64) uint16_t bits[286];
+  alignas(16) uint8_t approx_nbits[16];
+  alignas(64) uint8_t bits_lo[256];
+  alignas(64) uint8_t bits_hi[256];
+  alignas(16) uint8_t first16_nbits[16];
+  alignas(16) uint8_t last16_nbits_rev[16];
+  alignas(16) uint8_t first16_blo[16];
+  alignas(16) uint8_t last16_blo_rev[16];
+  alignas(16) uint8_t first16_bhi[16];
+  alignas(16) uint8_t last16_bhi_rev[16];
+  bool short_has_long;
+  uint32_t lz77_length_nbits[259];
+  uint32_t lz77_length_bits[259];
+  uint16_t end_bits;
+
+  void Init(const uint64_t *collected_data, uint64_t *data,
+            PackageMergeScratch &pm) {
+    for (size_t i = 0; i < 286; i++) {
+      data[i] = collected_data[i] + kBaselineData[i];
+    }
+    ComputeCodeLengthsLimited(data, 286, 14, nbits, pm);
+    ComputeCanonicalCode(nbits, bits, 286);
+    for (size_t i = 0; i < 256; i++) {
+      bits_lo[i] = static_cast<uint8_t>(bits[i] & 0xFF);
+      bits_hi[i] = static_cast<uint8_t>(bits[i] >> 8);
+    }
+    short_has_long = false;
+    for (size_t i = 0; i < 16; i++) {
+      first16_nbits[i] = nbits[i];
+      first16_blo[i] = static_cast<uint8_t>(bits[i] & 0xFF);
+      first16_bhi[i] = static_cast<uint8_t>(bits[i] >> 8);
+      size_t j = 255 - i;
+      last16_nbits_rev[i] = nbits[j];
+      last16_blo_rev[i] = static_cast<uint8_t>(bits[j] & 0xFF);
+      last16_bhi_rev[i] = static_cast<uint8_t>(bits[j] >> 8);
+      if (nbits[i] > 8 || nbits[j] > 8) {
+        short_has_long = true;
+      }
+    }
+    memset(lz77_length_nbits, 0, sizeof(lz77_length_nbits));
+    memset(lz77_length_bits, 0, sizeof(lz77_length_bits));
+    for (size_t i = 0; i < 29; i++) {
+      for (size_t j = 0; j < (1U << kLZ77NBits[i]); j++) {
+        lz77_length_nbits[kLZ77Base[i] + j] = nbits[257 + i] + kLZ77NBits[i];
+        lz77_length_bits[kLZ77Base[i] + j] =
+            bits[257 + i] | (j << nbits[257 + i]);
+      }
+    }
+    end_bits = bits[256];
+    approx_nbits[0] =
+        (nbits[0] <= 2)
+            ? static_cast<uint8_t>(std::max<int>(1, 2 * nbits[0] - 2))
+            : static_cast<uint8_t>(2 * nbits[0]);
+    for (size_t i = 1; i < 15; i++) {
+      approx_nbits[i] = nbits[i] + nbits[256 - i];
+    }
+    uint64_t mid_sum = 0, mid_cnt = 0;
+    for (size_t i = 15; i <= 241; i++) {
+      mid_sum += data[i] * nbits[i];
+      mid_cnt += data[i];
+    }
+    approx_nbits[15] = static_cast<uint8_t>(
+        std::min<uint64_t>(28, (2 * mid_sum + mid_cnt / 2) / mid_cnt));
+  }
+};
+
+struct EncodeScratch {
+  uint64_t symbol_counts[286];
+  uint64_t striped_counts[4][256];
+  uint64_t huff_data[286];
+  union {
+    PackageMergeScratch pm;
+    uint32_t dp[HuffmanTable::kDpBufElems];
+  } code_len;
+  union {
+    HuffmanTable huff;
+    FullHuffmanTable full_huff;
+  } tbl;
+};
+
+struct BitWriter {
+  FORCE_INLINE void Write(uint32_t count, uint64_t bits) {
+    buffer |= bits << bits_in_buffer;
+    bits_in_buffer += count;
+    memcpy(out, &buffer, 8);
+    size_t bytes_in_buffer = bits_in_buffer >> 3;
+    bits_in_buffer &= 7;
+    buffer >>= bytes_in_buffer * 8;
+    out += bytes_in_buffer;
+  }
+
+  void ZeroPadToByte() {
+    if (bits_in_buffer != 0) {
+      Write(8 - bits_in_buffer, 0);
+    }
+  }
+
+  void WriteBytes(const char *data, size_t count) {
+    if (count > 0) {
+      memcpy(out, data, count);
+      out += count;
+    }
+  }
+
+  unsigned char *out;
+  uint32_t bits_in_buffer = 0;
+  uint64_t buffer = 0;
+};
+
+static void WriteHuffmanCode(const uint8_t *nbits,
+                             BitWriter *__restrict writer) {
+  constexpr uint8_t kCodeLengthNbits[] = {
+      4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 0, 0, 0,
+  };
+  constexpr uint8_t kCodeLengthOrder[] = {
+      16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+  };
+  writer->Write(5, 29); // all lit/len codes
+  writer->Write(5, 0);  // distance code up to dist, included
+  writer->Write(4, 15); // all code length codes
+  for (size_t i = 0; i < 19; i++) {
+    writer->Write(3, kCodeLengthNbits[kCodeLengthOrder[i]]);
+  }
+
+  for (size_t i = 0; i < 286; i++) {
+    writer->Write(4, kBitReverseNibbleLookup[nbits[i]]);
+  }
+  writer->Write(4, 0b1000);
+}
+
+constexpr unsigned kAdler32Mod = 65521;
+
+static void UpdateAdler32(uint32_t &s1, uint32_t &s2, uint8_t byte) {
+  s1 += byte;
+  s2 += s1;
+  s1 %= kAdler32Mod;
+  s2 %= kAdler32Mod;
+}
+
+template <typename CB>
+static FORCE_INLINE void ForAllRLESymbols(size_t length, CB &&cb) {
+  assert(length >= 4);
+  length -= 1;
+
+  if (length < 258) {
+    // fast path if long sequences are rare in the image
+    cb(length, 1);
+  } else {
+    auto runs = length / 258;
+    auto remain = length % 258;
+    if (remain == 1 || remain == 2) {
+      remain += 258 - 3;
+      runs--;
+      cb(3, 1);
+    }
+    if (runs) {
+      cb(258, runs);
+    }
+    if (remain) {
+      cb(remain, 1);
+    }
+  }
+}
+
+static FORCE_INLINE void EncodeRLELocal(size_t run, const HuffmanTable &table,
+                                        BitWriter &lw) {
+  lw.Write(table.first16_nbits[0], table.first16_bits[0]);
+  ForAllRLESymbols(run, [&](size_t len, size_t count) {
+    uint32_t bits = table.lz77_length_bits[len];
+    auto nbits = table.lz77_length_nbits[len] + 1;
+    while (count--) {
+      lw.Write(nbits, bits);
+    }
+  });
+}
+
+static NOINLINE void EncodeRLE(size_t run, const HuffmanTable &table,
+                               BitWriter *__restrict writer) {
+  BitWriter lw = *writer;
+  EncodeRLELocal(run, table, lw);
+  *writer = lw;
+}
+
+static FORCE_INLINE void WriteScalarChunk(const uint8_t *p, size_t len,
+                                          const uint8_t *nbits,
+                                          const uint16_t *bits, BitWriter &lw) {
+  size_t k = 0;
+  for (; k + 4 <= len; k += 4) {
+    uint32_t x0 = p[k], x1 = p[k + 1], x2 = p[k + 2], x3 = p[k + 3];
+    uint32_t n0 = nbits[x0], n1 = nbits[x1], n2 = nbits[x2], n3 = nbits[x3];
+    uint64_t b01 = uint64_t(bits[x0]) | (uint64_t(bits[x1]) << n0);
+    uint64_t b23 = uint64_t(bits[x2]) | (uint64_t(bits[x3]) << n2);
+    uint32_t n01 = n0 + n1;
+    lw.Write(n01 + n2 + n3, b01 | (b23 << n01));
+  }
+  for (; k < len; k++) {
+    lw.Write(nbits[p[k]], bits[p[k]]);
+  }
+}
+
+static NOINLINE void EncodeRLEFull256(size_t run, const FullHuffmanTable &table,
+                                      BitWriter *__restrict writer) {
+  BitWriter lw = *writer;
+  lw.Write(table.nbits[0], table.bits[0]);
+  ForAllRLESymbols(run, [&](size_t len, size_t count) {
+    uint32_t b = table.lz77_length_bits[len];
+    uint32_t nb = table.lz77_length_nbits[len] + 1;
+    while (count--) {
+      lw.Write(nb, b);
+    }
+  });
+  *writer = lw;
+}
+
+static NOINLINE void EncodePartialFull256(const __m128i pdata, size_t len,
+                                          const FullHuffmanTable &table,
+                                          BitWriter *__restrict writer) {
+  alignas(16) uint8_t tmp[16];
+  _mm_store_si128(reinterpret_cast<__m128i *>(tmp), pdata);
+  BitWriter lw = *writer;
+  WriteScalarChunk(tmp, len, table.nbits, table.bits, lw);
+  *writer = lw;
+}
+
+static bool IsValidAdditionalChunkName(const char name[4]) {
+  for (size_t i = 0; i < 4; i++) {
+    unsigned char c = static_cast<unsigned char>(name[i]);
+    bool lo = (c >= 'a' && c <= 'z'), hi = (c >= 'A' && c <= 'Z');
+    if ((i == 0 && !lo) || (i == 2 && !hi) || (!lo && !hi)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static void AppendBE32(uint32_t value, BitWriter *__restrict writer) {
+  writer->Write(8, (value >> 24) & 0xFF);
+  writer->Write(8, (value >> 16) & 0xFF);
+  writer->Write(8, (value >> 8) & 0xFF);
+  writer->Write(8, value & 0xFF);
+}
+
+static void StoreBE32(unsigned char *dst, uint32_t v) {
+  dst[0] = (v >> 24) & 0xFF;
+  dst[1] = (v >> 16) & 0xFF;
+  dst[2] = (v >> 8) & 0xFF;
+  dst[3] = v & 0xFF;
+}
+
+static FORCE_INLINE bool ShouldSwap16(size_t bytes_per_channel,
+                                      char byte_order) {
+  if (bytes_per_channel != 2)
+    return false;
+  if (byte_order == FPNGE_ENDIAN_LITTLE)
+    return true;
+  if (byte_order == FPNGE_ENDIAN_NATIVE) {
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) &&                \
+    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    return false;
+#else
+    return true;
+#endif
+  }
+  return false;
+}
+
+static bool ShouldUseStoredBlock(size_t height, size_t sampled_rows,
+                                 size_t bytes_per_line,
+                                 const uint64_t *symbol_counts,
+                                 const uint8_t *nbits, uint8_t filter_sym) {
+  if (height == 0 || sampled_rows == 0) {
+    return false;
+  }
+  uint64_t est_bits = uint64_t(sampled_rows) * nbits[filter_sym];
+  for (size_t s = 0; s < 256; s++) {
+    est_bits += symbol_counts[s] * nbits[s];
+  }
+  for (size_t i = 0; i < 29; i++) {
+    est_bits += symbol_counts[257 + i] * (nbits[257 + i] + kLZ77NBits[i] + 1);
+  }
+  uint64_t total_raw_bytes = uint64_t(height) * (bytes_per_line + 1);
+  uint64_t stored_bits =
+      total_raw_bytes * 8 + ((total_raw_bytes + 65534) / 65535) * 40;
+  uint64_t huff_bits = (est_bits / sampled_rows) * height +
+                       ((est_bits % sampled_rows) * height) / sampled_rows;
+  if (sampled_rows < height) {
+    huff_bits += huff_bits / 64;
+  }
+  huff_bits += 1224; // Dynamic Huffman header (~153 bytes)
+  return huff_bits >= stored_bits;
+}
+
+struct Crc32State {
+  alignas(16) unsigned char bytes[64];
+};
+
+struct IsaOps {
+  size_t simd_width;
+  void (*collect_counts)(size_t, const unsigned char *, const unsigned char *,
+                         size_t, unsigned char *, uint64_t *, uint64_t (*)[256],
+                         const struct FPNGEOptions *);
+  void (*encode_row)(size_t, const unsigned char *, const unsigned char *,
+                     size_t, unsigned char *, const HuffmanTable &, uint32_t &,
+                     uint32_t &, BitWriter *, const struct FPNGEOptions *);
+  void (*encode_row_full256)(size_t, const unsigned char *,
+                             const unsigned char *, size_t, unsigned char *,
+                             const FullHuffmanTable &, uint32_t &, uint32_t &,
+                             BitWriter *, const struct FPNGEOptions *);
+  void (*copy_row)(unsigned char *, const unsigned char *, size_t, size_t,
+                   FPNGEColorChannelOrder, bool, size_t);
+  void (*adler32_span)(uint32_t &, uint32_t &, const unsigned char *, size_t);
+  void (*crc32_init)(Crc32State *);
+  size_t (*crc32_update)(Crc32State *, const unsigned char *, size_t);
+  uint32_t (*crc32_final)(Crc32State *, const unsigned char *, size_t);
+};
+
+static constexpr size_t kMaxIdatChunkSize = size_t{16} << 20; // 16 MiB
+
+struct IdatWriter {
+  BitWriter &writer;
+  const IsaOps &isa;
+  Crc32State crc;
+  unsigned char *len_pos = nullptr;
+  unsigned char *crc_pos = nullptr;
+  bool ok = true;
+
+  IdatWriter(BitWriter &w, const IsaOps &ops) : writer(w), isa(ops) { Begin(); }
+
+  void Begin() {
+    len_pos = writer.out;
+    writer.out += 4;
+    crc_pos = writer.out;
+    writer.WriteBytes("IDAT", 4);
+    isa.crc32_init(&crc);
+  }
+
+  void End() {
+    size_t len = static_cast<size_t>(writer.out - len_pos - 8);
+    if (len > size_t{0x7FFFFFFFu}) {
+      ok = false;
+    }
+    StoreBE32(len_pos, static_cast<uint32_t>(len));
+    unsigned char crc_be[4];
+    StoreBE32(crc_be, isa.crc32_final(&crc, crc_pos, writer.out - crc_pos));
+    writer.WriteBytes(reinterpret_cast<const char *>(crc_be), 4);
+  }
+
+  void Update() {
+    if (static_cast<size_t>(writer.out - len_pos - 8) >= kMaxIdatChunkSize) {
+      End();
+      Begin();
+    } else if (writer.out - crc_pos >= 8192) {
+      crc_pos += isa.crc32_update(&crc, crc_pos, writer.out - crc_pos);
+    }
+  }
+};
+
+static void WriteHeader(size_t width, size_t height, size_t bytes_per_channel,
+                        size_t num_channels, char cicp_colorspace,
+                        const FPNGEAdditionalChunk *additional_chunks,
+                        int num_additional_chunks, const IsaOps &isa,
+                        BitWriter *__restrict writer) {
+  constexpr uint8_t kPNGHeader[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+  for (size_t i = 0; i < 8; i++) {
+    writer->Write(8, kPNGHeader[i]);
+  }
+  // Length
+  writer->Write(32, 0x0d000000);
+  assert(writer->bits_in_buffer == 0);
+  unsigned char *crc_start = writer->out;
+  // IHDR
+  writer->Write(32, 0x52444849);
+  AppendBE32(static_cast<uint32_t>(width), writer);
+  AppendBE32(static_cast<uint32_t>(height), writer);
+  // Bit depth
+  writer->Write(8, bytes_per_channel * 8);
+  // Colour type
+  constexpr uint8_t numc_to_colour_type[] = {0, 0, 4, 2, 6};
+  writer->Write(8, numc_to_colour_type[num_channels]);
+  // Compression, filter and interlace methods.
+  writer->Write(24, 0);
+  assert(writer->bits_in_buffer == 0);
+  Crc32State crc_state;
+  isa.crc32_init(&crc_state);
+  uint32_t crc =
+      isa.crc32_final(&crc_state, crc_start, writer->out - crc_start);
+  AppendBE32(crc, writer);
+
+  if (cicp_colorspace == FPNGE_CICP_PQ) {
+    writer->Write(32, 0x04000000);
+    writer->Write(32, 0x50434963); // cICP
+    writer->Write(32, 0x01001009); // PQ, Rec2020
+    writer->Write(32, 0xfe23234d); // CRC
+  }
+  for (int i = 0; i < num_additional_chunks; i++) {
+    AppendBE32(static_cast<uint32_t>(additional_chunks[i].data_size), writer);
+    unsigned char *chunk_crc_start = writer->out;
+    uint32_t name = 0;
+    memcpy(&name, additional_chunks[i].name, 4);
+    writer->Write(32, name);
+    writer->WriteBytes(additional_chunks[i].data,
+                       static_cast<size_t>(additional_chunks[i].data_size));
+    isa.crc32_init(&crc_state);
+    uint32_t chunk_crc = isa.crc32_final(&crc_state, chunk_crc_start,
+                                         writer->out - chunk_crc_start);
+    AppendBE32(chunk_crc, writer);
+  }
+}
+
+static NOINLINE void
+EncodeStoredRows(const void *data, size_t width, size_t row_stride, size_t y0,
+                 size_t y1, size_t num_channels, size_t bytes_per_channel,
+                 size_t bytes_per_line, const struct FPNGEOptions *options,
+                 bool swap_16, bool is_last, unsigned char *row_buf,
+                 const IsaOps &isa, uint32_t &s1, uint32_t &s2,
+                 IdatWriter &idat) {
+  uint64_t stream_rem = uint64_t(y1 - y0) * (1 + bytes_per_line);
+  size_t blk_rem = 0;
+  auto emit = [&](const unsigned char *p, size_t n) {
+    while (n > 0) {
+      if (blk_rem == 0) {
+        size_t chunk =
+            static_cast<size_t>(std::min<uint64_t>(65535, stream_rem));
+        uint16_t len = uint16_t(chunk);
+        uint16_t nlen = uint16_t(~len);
+        const unsigned char hdr[4] = {uint8_t(len), uint8_t(len >> 8),
+                                      uint8_t(nlen), uint8_t(nlen >> 8)};
+        idat.Update();
+        idat.writer.Write(3, (is_last && chunk == stream_rem) ? 0b001 : 0b000);
+        idat.writer.ZeroPadToByte();
+        idat.writer.WriteBytes(reinterpret_cast<const char *>(hdr), 4);
+        blk_rem = chunk;
+      }
+      size_t take = std::min(n, blk_rem);
+      idat.writer.WriteBytes(reinterpret_cast<const char *>(p), take);
+      p += take;
+      n -= take;
+      blk_rem -= take;
+      stream_rem -= take;
+    }
+  };
+  const bool need_copy =
+      swap_16 ||
+      (options->channel_order != FPNGE_ORDER_RGB && num_channels > 2);
+  for (size_t y = y0; y < y1; y++) {
+    const unsigned char *row =
+        static_cast<const unsigned char *>(data) + row_stride * y;
+    if (need_copy) {
+      isa.copy_row(row_buf, row, num_channels, bytes_per_channel,
+                   (FPNGEColorChannelOrder)options->channel_order, swap_16,
+                   width);
+      row = row_buf;
+    }
+    const uint8_t filter = 0;
+    UpdateAdler32(s1, s2, filter);
+    emit(&filter, 1);
+    isa.adler32_span(s1, s2, row, bytes_per_line);
+    emit(row, bytes_per_line);
+    idat.Update();
+  }
+}
+
+} // namespace
 
 #if FPNGE_ENABLE_DYNAMIC_DISPATCH
 #define FPNGE_SELF_INCLUDE
@@ -266,11 +1177,7 @@ namespace avx512vbmi {
 #endif // FPNGE_NEED_AVX512VBMI_DISPATCH
 } // namespace
 
-using EncodeImplFn = size_t (*)(size_t, size_t, const void *, size_t, size_t,
-                                size_t, void *, size_t,
-                                const struct FPNGEOptions *);
-
-static NOINLINE EncodeImplFn SelectEncodeImpl() noexcept {
+static NOINLINE const IsaOps *SelectIsaOps() noexcept {
   __builtin_cpu_init();
   if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("pclmul") &&
       __builtin_cpu_supports("bmi2")) {
@@ -282,19 +1189,19 @@ static NOINLINE EncodeImplFn SelectEncodeImpl() noexcept {
 #if FPNGE_NEED_AVX512VBMI_DISPATCH
       if (__builtin_cpu_supports("avx512vbmi") &&
           __builtin_cpu_supports("vpclmulqdq")) {
-        return &avx512vbmi::FPNGEEncodeImpl;
+        return &avx512vbmi::kIsaOps;
       }
 #endif
 #if FPNGE_NEED_AVX512_DISPATCH
-      return &avx512::FPNGEEncodeImpl;
+      return &avx512::kIsaOps;
 #endif
     }
 #endif
 #if FPNGE_NEED_AVX2_DISPATCH
-    return &avx2::FPNGEEncodeImpl;
+    return &avx2::kIsaOps;
 #endif
   }
-  return &base::FPNGEEncodeImpl;
+  return &base::kIsaOps;
 }
 
 #undef FPNGE_SELF_INCLUDE
@@ -568,520 +1475,6 @@ constexpr size_t kSimdWidth = 16;
 using DefaultSimd = Simd<kSimdWidth>;
 using Vec = DefaultSimd::Vec;
 
-alignas(16) constexpr uint8_t kBitReverseNibbleLookup[16] = {
-    0b0000, 0b1000, 0b0100, 0b1100, 0b0010, 0b1010, 0b0110, 0b1110,
-    0b0001, 0b1001, 0b0101, 0b1101, 0b0011, 0b1011, 0b0111, 0b1111,
-};
-
-static constexpr uint8_t kLZ77NBits[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1,
-                                           1, 1, 2, 2, 2, 2, 3, 3, 3, 3,
-                                           4, 4, 4, 4, 5, 5, 5, 5, 0};
-
-static constexpr uint16_t kLZ77Base[29] = {
-    3,  4,  5,  6,  7,  8,  9,  10, 11,  13,  15,  17,  19,  23, 27,
-    31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
-
-static uint16_t BitReverse(size_t nbits, uint16_t bits) {
-  uint16_t rev16 = (kBitReverseNibbleLookup[bits & 0xF] << 12) |
-                   (kBitReverseNibbleLookup[(bits >> 4) & 0xF] << 8) |
-                   (kBitReverseNibbleLookup[(bits >> 8) & 0xF] << 4) |
-                   (kBitReverseNibbleLookup[bits >> 12]);
-  return rev16 >> (16 - nbits);
-}
-
-static constexpr uint64_t kBaselineData[286] = {
-    113, 54, 28, 18, 12, 9, 7, 6, 5, 4, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 1,
-    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1,   1,  1,  1,  1,  1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 4, 5, 6, 7, 9,
-    12,  18, 29, 54, 1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1,   1,  1,  1,  1,  1, 1, 1, 1, 1, 1, 1, 1,
-};
-
-static void ComputeCanonicalCode(const uint8_t *nbits, uint16_t *bits,
-                                 size_t n = 286) {
-  uint16_t code_length_counts[16] = {};
-  for (size_t i = 0; i < n; i++) {
-    code_length_counts[nbits[i]]++;
-  }
-  code_length_counts[0] = 0;
-  uint16_t next_code[16] = {};
-  uint16_t code = 0;
-  for (size_t i = 1; i < 16; i++) {
-    code = static_cast<uint16_t>((code + code_length_counts[i - 1]) << 1);
-    next_code[i] = code;
-  }
-  for (size_t i = 0; i < n; i++) {
-    bits[i] = nbits[i] ? BitReverse(nbits[i], next_code[nbits[i]]++) : 0;
-  }
-}
-
-// Exact length-limited Huffman code lengths via Moffat & Katajainen's
-// prefix-count Package-Merge (globally optimal for max_len <= 15).
-static void ComputeCodeLengthsLimited(const uint64_t *freqs, size_t n,
-                                      size_t max_len, uint8_t *nbits) {
-  constexpr size_t kMaxSyms = 286;
-  constexpr size_t kMaxList = 2 * kMaxSyms;
-  assert(n >= 1 && n <= kMaxSyms && max_len >= 1 && max_len <= 15);
-  std::fill(nbits, nbits + n, 0);
-  std::pair<uint64_t, uint16_t> leaves[kMaxSyms];
-  size_t k = 0;
-  for (size_t i = 0; i < n; i++) {
-    if (freqs[i] > 0) {
-      leaves[k++] = {freqs[i], static_cast<uint16_t>(i)};
-    }
-  }
-  assert(k <= (size_t(1) << max_len));
-  if (k <= 1) {
-    nbits[k ? leaves[0].second : 0] = 1;
-    return;
-  }
-  std::sort(leaves, leaves + k);
-
-  uint64_t w_buf[2][kMaxList];
-  uint16_t leaf_prefix[15][kMaxList];
-  size_t prev_len = 0;
-  for (size_t lvl = 0; lvl < max_len; lvl++) {
-    const uint64_t *prev_w = w_buf[(lvl + 1) & 1];
-    uint64_t *cur_w = w_buf[lvl & 1];
-    const size_t num_pkgs = prev_len / 2;
-    size_t a = 0, b = 0, m = 0;
-    leaf_prefix[lvl][0] = 0;
-    while (a < k || b < num_pkgs) {
-      uint64_t pw = (b < num_pkgs) ? (prev_w[2 * b] + prev_w[2 * b + 1]) : 0;
-      if (b >= num_pkgs || (a < k && leaves[a].first <= pw)) {
-        cur_w[m] = leaves[a].first;
-        a++;
-      } else {
-        cur_w[m] = pw;
-        b++;
-      }
-      m++;
-      leaf_prefix[lvl][m] = static_cast<uint16_t>(a);
-    }
-    prev_len = m;
-  }
-
-  size_t take = 2 * k - 2;
-  assert(take <= prev_len);
-  for (size_t lvl = max_len; lvl-- > 0;) {
-    size_t a = leaf_prefix[lvl][take];
-    for (size_t i = 0; i < a; i++) {
-      nbits[leaves[i].second]++;
-    }
-    take = 2 * (take - a);
-  }
-  assert(take == 0);
-#ifndef NDEBUG
-  uint32_t kraft = 0;
-  for (size_t i = 0; i < k; i++) {
-    uint8_t d = nbits[leaves[i].second];
-    assert(d >= 1 && d <= max_len);
-    kraft += uint32_t(1) << (max_len - d);
-  }
-  assert(kraft == (uint32_t(1) << max_len));
-#endif
-}
-
-struct HuffmanTable {
-  uint8_t nbits[286];
-  uint16_t end_bits;
-
-  alignas(16) uint8_t approx_nbits[16];
-
-  alignas(16) uint8_t first16_nbits[16];
-  alignas(16) uint8_t first16_bits[16];
-
-  alignas(16) uint8_t last16_nbits_rev[16];
-  alignas(16) uint8_t last16_bits_rev[16];
-
-#if FPNGE_AVX512VBMI
-  alignas(64) uint8_t short_nbits_lut[64] = {};
-  alignas(64) uint8_t short_bits_lut[64] = {};
-#endif
-
-  alignas(16) uint8_t mid_lowbits[16];
-  alignas(16) uint8_t mid_nibble_lo[16];
-  alignas(16) uint8_t mid_nibble_hi[16];
-  uint8_t mid_nbits;
-
-  uint32_t lz77_length_nbits[259] = {};
-  uint32_t lz77_length_bits[259] = {};
-
-  template <typename T>
-  static void RunCodeLengthsDP(const uint64_t *freqs, size_t n,
-                               const uint8_t *min_limit,
-                               const uint8_t *max_limit, size_t precision,
-                               size_t max_off, uint64_t freqsum, uint8_t *nbits,
-                               T *dynp, uint64_t mid_and_tail_freq = 0,
-                               uint8_t *mid_nbits_out = nullptr) {
-    const size_t stride = max_off + 1;
-    const T infty = static_cast<T>(freqsum * precision);
-    std::fill(dynp, dynp + stride * (n + 1), infty);
-    dynp[0] = 0;
-    for (size_t sym = 0; sym < n; sym++) {
-      const T *prev_row = dynp + sym * stride;
-      T *cur_row = dynp + (sym + 1) * stride;
-      const T f = static_cast<T>(freqs[sym]);
-      for (size_t bits = min_limit[sym]; bits <= max_limit[sym]; bits++) {
-        const size_t off_delta = size_t(1) << (precision - bits);
-        const T add = f * static_cast<T>(bits);
-        for (size_t off = 0; off + off_delta <= max_off; off++) {
-          T cand = prev_row[off] + add;
-          if (cand < cur_row[off + off_delta]) {
-            cur_row[off + off_delta] = cand;
-          }
-        }
-      }
-    }
-
-    size_t sym = n;
-    size_t off = max_off;
-    if (mid_nbits_out != nullptr) {
-      uint8_t best_mid = 12;
-      uint64_t best_cost = ~uint64_t{0};
-      for (uint8_t m = 9; m <= 12; m++) {
-        // Reserve 2^(12 - m) of 256 Kraft slots for the tail so the canonical
-        // mid-code start is always 16-aligned (avoiding any mid_offset).
-        size_t tail_slots = size_t(1) << (12 - m);
-        size_t cand_off = 256 - tail_slots - (size_t(224) >> (m - 8));
-        uint64_t cost = static_cast<uint64_t>(dynp[n * stride + cand_off]) +
-                        mid_and_tail_freq * m;
-        if (cost < best_cost) {
-          best_cost = cost;
-          best_mid = m;
-          off = cand_off;
-        }
-      }
-      *mid_nbits_out = best_mid;
-    }
-    while (sym-- > 0) {
-      assert(off > 0);
-      const T *prev_row = dynp + sym * stride;
-      const T cur_val = dynp[(sym + 1) * stride + off];
-      const T f = static_cast<T>(freqs[sym]);
-      for (size_t bits = min_limit[sym]; bits <= max_limit[sym]; bits++) {
-        const size_t off_delta = size_t(1) << (precision - bits);
-        if (off_delta <= off &&
-            cur_val == prev_row[off - off_delta] + f * static_cast<T>(bits)) {
-          off -= off_delta;
-          nbits[sym] = bits;
-          break;
-        }
-      }
-    }
-  }
-
-  // Computes nbits[i] for i <= n, subject to min_limit[i] <= nbits[i] <=
-  // max_limit[i], so to minimize sum(nbits[i] * freqs[i]).
-  static void ComputeCodeLengths(const uint64_t *freqs, size_t n,
-                                 uint8_t *min_limit, uint8_t *max_limit,
-                                 uint8_t *nbits, size_t target_slots = 0,
-                                 uint64_t mid_and_tail_freq = 0,
-                                 uint8_t *mid_nbits_out = nullptr) {
-    size_t precision = 0;
-    uint64_t freqsum = 0;
-    for (size_t i = 0; i < n; i++) {
-      assert(freqs[i] != 0);
-      freqsum += freqs[i];
-      if (min_limit[i] < 1)
-        min_limit[i] = 1;
-      assert(min_limit[i] <= max_limit[i]);
-      precision = std::max<size_t>(max_limit[i], precision);
-    }
-    const size_t max_off =
-        target_slots ? target_slots : (size_t(1) << precision);
-    const size_t total_elems = (max_off + 1) * (n + 1);
-    constexpr size_t kMaxStackElems = 34 * 242;
-    if (total_elems <= kMaxStackElems && precision > 0 &&
-        freqsum < (uint64_t(1) << 31) / precision) {
-      uint32_t stack_dp[kMaxStackElems];
-      RunCodeLengthsDP(freqs, n, min_limit, max_limit, precision, max_off,
-                       freqsum, nbits, stack_dp, mid_and_tail_freq,
-                       mid_nbits_out);
-    } else {
-      std::vector<uint64_t> heap_dp(total_elems);
-      RunCodeLengthsDP(freqs, n, min_limit, max_limit, precision, max_off,
-                       freqsum, nbits, heap_dp.data(), mid_and_tail_freq,
-                       mid_nbits_out);
-    }
-  }
-
-  void ComputeNBits(const uint64_t *collected_data) {
-    uint64_t data[286];
-
-    for (size_t i = 0; i < 286; i++) {
-      data[i] = collected_data[i] + kBaselineData[i];
-    }
-
-    // Solve DP once over up to 241 Kraft slots for the 33 free symbols,
-    // then select m in {9..12} minimizing cost over remaining free/mid/tail
-    // slots.
-    uint64_t free_data[33];
-    uint8_t free_min[33] = {};
-    uint8_t free_max[33];
-    for (size_t i = 0; i < 33; i++) {
-      free_max[i] = 8;
-    }
-    for (size_t i = 0; i < 16; i++) {
-      free_data[i] = data[i];
-    }
-    for (size_t j = 0; j < 16; j++) {
-      free_data[16 + j] = data[240 + j];
-    }
-    free_data[32] = data[285];
-
-    uint64_t mid_and_tail_freq = 0;
-    for (size_t i = 16; i < 240; i++) {
-      mid_and_tail_freq += data[i];
-    }
-    for (size_t i = 256; i < 285; i++) {
-      mid_and_tail_freq += data[i];
-    }
-
-    uint8_t free_nbits[33] = {};
-    uint8_t chosen_mid_nbits = 12;
-    ComputeCodeLengths(free_data, 33, free_min, free_max, free_nbits, 256 - 15,
-                       mid_and_tail_freq, &chosen_mid_nbits);
-
-    // Compute "extra" code lengths for symbols >= 256, except 285.
-    // Allocating 2^(12 - chosen_mid_nbits) out of 256 Kraft slots
-    // (tail_base = chosen_mid_nbits - 4) keeps the canonical start code for
-    // mid symbols 16-aligned (mid_offset == 0).
-    uint8_t tail_nbits[29] = {};
-    uint8_t tail_min_limit[29] = {};
-    uint8_t tail_max_limit[29] = {};
-    for (size_t i = 0; i < 29; i++) {
-      tail_min_limit[i] = 4;
-      tail_max_limit[i] = 7;
-    }
-    ComputeCodeLengths(data + 256, 29, tail_min_limit, tail_max_limit,
-                       tail_nbits);
-
-    for (size_t i = 0; i < 16; i++) {
-      nbits[i] = free_nbits[i];
-    }
-    for (size_t i = 16; i < 240; i++) {
-      nbits[i] = chosen_mid_nbits;
-    }
-    for (size_t i = 0; i < 16; i++) {
-      nbits[240 + i] = free_nbits[16 + i];
-    }
-    uint8_t tail_base = chosen_mid_nbits - 4;
-    for (size_t i = 0; i < 29; i++) {
-      nbits[256 + i] = tail_base + tail_nbits[i];
-    }
-    nbits[285] = free_nbits[32];
-  }
-
-  void FillNBits() {
-    mid_nbits = nbits[16];
-    assert(mid_nbits >= 9 && mid_nbits <= 12);
-    for (size_t i = 16; i < 240; i++) {
-      assert(nbits[i] == mid_nbits);
-    }
-    for (size_t i = 0; i < 16; i++) {
-      first16_nbits[i] = nbits[i];
-      last16_nbits_rev[i] = nbits[255 - i];
-#if FPNGE_AVX512VBMI
-      short_nbits_lut[i] = nbits[240 + i];
-      short_nbits_lut[16 + i] = nbits[i];
-#endif
-    }
-    // Construct lz77 lookup tables.
-    for (size_t i = 0; i < 29; i++) {
-      for (size_t j = 0; j < (1U << kLZ77NBits[i]); j++) {
-        lz77_length_nbits[kLZ77Base[i] + j] = nbits[257 + i] + kLZ77NBits[i];
-      }
-    }
-
-    approx_nbits[0] =
-        (nbits[0] <= 2)
-            ? static_cast<uint8_t>(std::max<int>(1, 2 * nbits[0] - 2))
-            : static_cast<uint8_t>(2 * nbits[0]);
-    for (size_t i = 1; i < 15; i++) {
-      approx_nbits[i] = nbits[i] + nbits[256 - i];
-    }
-    approx_nbits[15] = static_cast<uint8_t>(2 * mid_nbits);
-  }
-
-  void FillBits() {
-    uint16_t bits[286];
-    ComputeCanonicalCode(nbits, bits);
-    for (size_t i = 0; i < 16; i++) {
-      first16_bits[i] = bits[i];
-      last16_bits_rev[i] = bits[255 - i];
-#if FPNGE_AVX512VBMI
-      short_bits_lut[i] = bits[240 + i];
-      short_bits_lut[16 + i] = bits[i];
-#endif
-    }
-    assert((BitReverse(mid_nbits, bits[16]) & 15) == 0);
-    memset(mid_lowbits, 0, sizeof(mid_lowbits));
-    const uint16_t low_mask = (1U << (mid_nbits - 4)) - 1;
-    for (size_t i = 16; i < 240; i++) {
-      mid_lowbits[i >> 4] = static_cast<uint8_t>(bits[i] & low_mask);
-    }
-    for (size_t j = 0; j < 16; j++) {
-      uint16_t rev =
-          static_cast<uint16_t>(kBitReverseNibbleLookup[j]) << (mid_nbits - 4);
-      mid_nibble_lo[j] = static_cast<uint8_t>(rev & 0xFF);
-      mid_nibble_hi[j] = static_cast<uint8_t>(rev >> 8);
-    }
-#ifndef NDEBUG
-    for (size_t i = 16; i < 240; i++) {
-      uint8_t lo = mid_lowbits[i >> 4] | mid_nibble_lo[i & 15];
-      uint8_t hi = mid_nibble_hi[i & 15];
-      assert((uint16_t(lo) | (uint16_t(hi) << 8)) == bits[i]);
-    }
-#endif
-    end_bits = bits[256];
-    // Construct lz77 lookup tables.
-    for (size_t i = 0; i < 29; i++) {
-      for (size_t j = 0; j < (1U << kLZ77NBits[i]); j++) {
-        lz77_length_bits[kLZ77Base[i] + j] =
-            bits[257 + i] | (j << nbits[257 + i]);
-      }
-    }
-  }
-
-  HuffmanTable(const uint64_t *collected_data) {
-    ComputeNBits(collected_data);
-    FillNBits();
-    FillBits();
-  }
-};
-
-struct FullHuffmanTable {
-  alignas(64) uint8_t nbits[286];
-  alignas(64) uint16_t bits[286];
-  alignas(16) uint8_t approx_nbits[16];
-#if FPNGE_AVX512VBMI
-  alignas(64) uint8_t bits_lo[256];
-  alignas(64) uint8_t bits_hi[256];
-#else
-  alignas(16) uint8_t first16_nbits[16];
-  alignas(16) uint8_t last16_nbits_rev[16];
-  alignas(16) uint8_t first16_blo[16];
-  alignas(16) uint8_t last16_blo_rev[16];
-  alignas(16) uint8_t first16_bhi[16];
-  alignas(16) uint8_t last16_bhi_rev[16];
-  bool short_has_long;
-#endif
-  uint32_t lz77_length_nbits[259] = {};
-  uint32_t lz77_length_bits[259] = {};
-  uint16_t end_bits;
-
-  explicit FullHuffmanTable(const uint64_t *collected_data) {
-    uint64_t data[286];
-    for (size_t i = 0; i < 286; i++) {
-      data[i] = collected_data[i] + kBaselineData[i];
-    }
-    ComputeCodeLengthsLimited(data, 286, 14, nbits);
-    ComputeCanonicalCode(nbits, bits, 286);
-#if FPNGE_AVX512VBMI
-    for (size_t i = 0; i < 256; i++) {
-      bits_lo[i] = static_cast<uint8_t>(bits[i] & 0xFF);
-      bits_hi[i] = static_cast<uint8_t>(bits[i] >> 8);
-    }
-#else
-    short_has_long = false;
-    for (size_t i = 0; i < 16; i++) {
-      first16_nbits[i] = nbits[i];
-      first16_blo[i] = static_cast<uint8_t>(bits[i] & 0xFF);
-      first16_bhi[i] = static_cast<uint8_t>(bits[i] >> 8);
-      size_t j = 255 - i;
-      last16_nbits_rev[i] = nbits[j];
-      last16_blo_rev[i] = static_cast<uint8_t>(bits[j] & 0xFF);
-      last16_bhi_rev[i] = static_cast<uint8_t>(bits[j] >> 8);
-      if (nbits[i] > 8 || nbits[j] > 8) {
-        short_has_long = true;
-      }
-    }
-#endif
-    for (size_t i = 0; i < 29; i++) {
-      for (size_t j = 0; j < (1U << kLZ77NBits[i]); j++) {
-        lz77_length_nbits[kLZ77Base[i] + j] = nbits[257 + i] + kLZ77NBits[i];
-        lz77_length_bits[kLZ77Base[i] + j] =
-            bits[257 + i] | (j << nbits[257 + i]);
-      }
-    }
-    end_bits = bits[256];
-    approx_nbits[0] =
-        (nbits[0] <= 2)
-            ? static_cast<uint8_t>(std::max<int>(1, 2 * nbits[0] - 2))
-            : static_cast<uint8_t>(2 * nbits[0]);
-    for (size_t i = 1; i < 15; i++) {
-      approx_nbits[i] = nbits[i] + nbits[256 - i];
-    }
-    uint64_t mid_sum = 0, mid_cnt = 0;
-    for (size_t i = 15; i <= 241; i++) {
-      mid_sum += data[i] * nbits[i];
-      mid_cnt += data[i];
-    }
-    approx_nbits[15] = static_cast<uint8_t>(
-        std::min<uint64_t>(28, (2 * mid_sum + mid_cnt / 2) / mid_cnt));
-  }
-};
-
-struct BitWriter {
-  FORCE_INLINE void Write(uint32_t count, uint64_t bits) {
-    buffer |= bits << bits_in_buffer;
-    bits_in_buffer += count;
-    memcpy(out, &buffer, 8);
-    size_t bytes_in_buffer = bits_in_buffer >> 3;
-    bits_in_buffer &= 7;
-    buffer >>= bytes_in_buffer * 8;
-    out += bytes_in_buffer;
-  }
-
-  void ZeroPadToByte() {
-    if (bits_in_buffer != 0) {
-      Write(8 - bits_in_buffer, 0);
-    }
-  }
-
-  void WriteBytes(const char *data, size_t count) {
-    if (count > 0) {
-      memcpy(out, data, count);
-      out += count;
-    }
-  }
-
-  unsigned char *out;
-  uint32_t bits_in_buffer = 0;
-  uint64_t buffer = 0;
-};
-
-static void WriteHuffmanCode(const uint8_t *nbits,
-                             BitWriter *__restrict writer) {
-  constexpr uint8_t kCodeLengthNbits[] = {
-      4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 0, 0, 0,
-  };
-  constexpr uint8_t kCodeLengthOrder[] = {
-      16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
-  };
-  writer->Write(5, 29); // all lit/len codes
-  writer->Write(5, 0);  // distance code up to dist, included
-  writer->Write(4, 15); // all code length codes
-  for (size_t i = 0; i < 19; i++) {
-    writer->Write(3, kCodeLengthNbits[kCodeLengthOrder[i]]);
-  }
-
-  for (size_t i = 0; i < 286; i++) {
-    writer->Write(4, kBitReverseNibbleLookup[nbits[i]]);
-  }
-  writer->Write(4, 0b1000);
-}
-
 #if FPNGE_PCLMUL
 alignas(32) static const uint8_t pshufb_shf_table[] = {
     0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a,
@@ -1091,23 +1484,23 @@ alignas(32) static const uint8_t pshufb_shf_table[] = {
 class Crc32 {
   __m128i x0, x1, x2, x3;
 
-  static inline __m128i double_xor(__m128i a, __m128i b, __m128i c) {
+  static __m128i double_xor(__m128i a, __m128i b, __m128i c) {
 #if FPNGE_AVX512
     return _mm_ternarylogic_epi32(a, b, c, 0x96);
 #else
     return _mm_xor_si128(_mm_xor_si128(a, b), c);
 #endif
   }
-  static inline __m128i do_one_fold(__m128i src, __m128i data, __m128i k) {
+  static __m128i do_one_fold(__m128i src, __m128i data, __m128i k) {
     return double_xor(_mm_clmulepi64_si128(src, k, 0x01),
                       _mm_clmulepi64_si128(src, k, 0x10), data);
   }
-  static inline __m128i do_one_fold(__m128i src, __m128i data) {
+  static __m128i do_one_fold(__m128i src, __m128i data) {
     return do_one_fold(src, data, _mm_set_epi32(1, 0x54442bd4, 1, 0xc6e41596));
   }
 
 public:
-  Crc32() {
+  void init() {
     x0 = _mm_cvtsi32_si128(0x9db42487);
     x1 = _mm_setzero_si128();
     x2 = _mm_setzero_si128();
@@ -1307,7 +1700,7 @@ class Crc32 {
 
   // this is based off Fast CRC32 slice-by-8:
   // https://create.stephan-brumme.com/crc32/
-  static inline uint32_t crc_process_iter(uint32_t crc, const void *current) {
+  static uint32_t crc_process_iter(uint32_t crc, const void *current) {
     uint32_t one, two;
     memcpy(&one, current, sizeof(one));
     memcpy(&two, static_cast<const char *>(current) + sizeof(one), sizeof(two));
@@ -1323,7 +1716,7 @@ class Crc32 {
   }
 
 public:
-  Crc32() : state(0xffffffff) {}
+  void init() { state = 0xffffffff; }
   size_t update(const unsigned char *__restrict data, size_t len) {
     auto amount = len & ~size_t{7};
     for (size_t i = 0; i < amount; i += 8) {
@@ -1342,13 +1735,21 @@ public:
 
 #endif
 
-constexpr unsigned kAdler32Mod = 65521;
+static void Crc32Init(Crc32State *state) {
+  static_assert(sizeof(Crc32) <= sizeof(Crc32State) &&
+                    alignof(Crc32) <= alignof(Crc32State),
+                "Crc32State too small");
+  reinterpret_cast<Crc32 *>(state->bytes)->init();
+}
 
-static void UpdateAdler32(uint32_t &s1, uint32_t &s2, uint8_t byte) {
-  s1 += byte;
-  s2 += s1;
-  s1 %= kAdler32Mod;
-  s2 %= kAdler32Mod;
+static size_t Crc32Update(Crc32State *state, const unsigned char *data,
+                          size_t len) {
+  return reinterpret_cast<Crc32 *>(state->bytes)->update(data, len);
+}
+
+static uint32_t Crc32Final(Crc32State *state, const unsigned char *data,
+                           size_t len) {
+  return reinterpret_cast<Crc32 *>(state->bytes)->update_final(data, len);
 }
 
 template <bool odd_lanes_zero = false>
@@ -1514,13 +1915,15 @@ ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
     cb_adl(pdata, S::kWidth, off, false);
   };
   if (S::kWidth <= bytes_per_line) {
-    handle_full(PredictVec<predictor, true>(current_row_buf, top_buf, bpp, 0),
-                0);
-    i = S::kWidth;
-  }
-  for (; i + S::kWidth <= bytes_per_line; i += S::kWidth) {
-    handle_full(PredictVec<predictor, false>(current_row_buf, top_buf, bpp, i),
-                i);
+    Vec pdata = PredictVec<predictor, true>(current_row_buf, top_buf, bpp, 0);
+    for (;;) {
+      handle_full(pdata, i);
+      i += S::kWidth;
+      if (i + S::kWidth > bytes_per_line) {
+        break;
+      }
+      pdata = PredictVec<predictor, false>(current_row_buf, top_buf, bpp, i);
+    }
   }
   size_t bytes_remaining = bytes_per_line - i;
   if (bytes_remaining) {
@@ -1538,7 +1941,7 @@ ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
           cb_rle(run);
           run = 0;
         }
-        cb_partial(S::zext128(S::extract128(pdata, off / 16)), len);
+        cb_partial(S::extract128(pdata, off / 16), len);
       }
     }
     cb_adl(pdata, bytes_remaining, i, false);
@@ -1559,8 +1962,8 @@ ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
       bytes_per_line, current_row_buf, top_buf, bpp, cb_full, cb_partial,
       cb_adl, cb_rle,
       [&](const Vec pdata, S::LaneMask nz, size_t &run) FORCE_INLINE_LAMBDA {
-#if FPNGE_AVX512
-        for (size_t lane = 0; lane < 4; ++lane) {
+#if FPNGE_AVX2
+        for (size_t lane = 0; lane < S::kWidth / 16; ++lane) {
           if (uint16_t(nz >> (lane * 16)) == 0) {
             run += 16;
           } else {
@@ -1568,20 +1971,8 @@ ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
               cb_rle(run);
               run = 0;
             }
-            cb_partial(S::zext128(S::extract128(pdata, lane)), 16);
+            cb_partial(S::extract128(pdata, lane), 16);
           }
-        }
-#elif FPNGE_AVX2
-        if ((nz & 0xFFFFu) == 0) {
-          cb_rle(run + 16);
-          run = 0;
-          cb_partial(S::zext128(_mm256_extracti128_si256(pdata, 1)), 16);
-        } else {
-          if (run != 0) {
-            cb_rle(run);
-          }
-          cb_partial(pdata, 16);
-          run = 16;
         }
 #else
         (void)pdata;
@@ -1614,31 +2005,6 @@ static void ProcessRow(uint8_t predictor, size_t bytes_per_line,
     assert(predictor == 0);
     ProcessRow<0>(bytes_per_line, current_row_buf, top_buf, bpp, cb_full,
                   cb_partial, cb_adl, cb_rle);
-  }
-}
-
-template <typename CB>
-static FORCE_INLINE void ForAllRLESymbols(size_t length, CB &&cb) {
-  assert(length >= 4);
-  length -= 1;
-
-  if (length < 258) {
-    // fast path if long sequences are rare in the image
-    cb(length, 1);
-  } else {
-    auto runs = length / 258;
-    auto remain = length % 258;
-    if (remain == 1 || remain == 2) {
-      remain += 258 - 3;
-      runs--;
-      cb(3, 1);
-    }
-    if (runs) {
-      cb(258, runs);
-    }
-    if (remain) {
-      cb(remain, 1);
-    }
   }
 }
 
@@ -2120,45 +2486,24 @@ EncodeVec(typename Simd<W>::Vec bytes, size_t bytes_in_vec,
   }
 }
 
-#if FPNGE_AVX512
-static NOINLINE void EncodePartialChunk(const Vec bytes,
+static NOINLINE void EncodePartialChunk(const __m128i bytes,
                                           const size_t bytes_in_vec,
                                           const HuffmanTable &table,
                                           BitWriter *__restrict writer) {
   BitWriter lw = *writer;
   assert(bytes_in_vec >= 1 && bytes_in_vec <= 16);
   EncodeLuts<16> luts(table);
-  EncodeVec<true, 16>(_mm512_castsi512_si128(bytes), bytes_in_vec, luts, lw);
-  *writer = lw;
-}
-#endif
-
-static FORCE_INLINE void EncodeRLELocal(size_t run, const HuffmanTable &table,
-                                        BitWriter &lw) {
-  lw.Write(table.first16_nbits[0], table.first16_bits[0]);
-  ForAllRLESymbols(run, [&](size_t len, size_t count) {
-    uint32_t bits = table.lz77_length_bits[len];
-    auto nbits = table.lz77_length_nbits[len] + 1;
-    while (count--) {
-      lw.Write(nbits, bits);
-    }
-  });
-}
-
-static NOINLINE void EncodeRLE(size_t run, const HuffmanTable &table,
-                               BitWriter *__restrict writer) {
-  BitWriter lw = *writer;
-  EncodeRLELocal(run, table, lw);
+  EncodeVec<true, 16>(bytes, bytes_in_vec, luts, lw);
   *writer = lw;
 }
 
-#if FPNGE_AVX512
-static NOINLINE void EncodeMixed64(const Vec pdata, uint64_t nz, size_t &run,
-                                   const HuffmanTable &table,
-                                   BitWriter *__restrict writer) {
+#if FPNGE_AVX2
+static NOINLINE void EncodeMixed(const Vec pdata, DefaultSimd::LaneMask nz,
+                                 size_t &run, const HuffmanTable &table,
+                                 BitWriter *__restrict writer) {
   BitWriter lw = *writer;
   EncodeLuts<16> luts(table);
-  for (size_t lane = 0; lane < 4; ++lane) {
+  for (size_t lane = 0; lane < DefaultSimd::kWidth / 16; ++lane) {
     if (uint16_t(nz >> (lane * 16)) == 0) {
       run += 16;
     } else {
@@ -2166,7 +2511,7 @@ static NOINLINE void EncodeMixed64(const Vec pdata, uint64_t nz, size_t &run,
         EncodeRLELocal(run, table, lw);
         run = 0;
       }
-      EncodeVec<false, 16>(Simd<64>::extract128(pdata, lane), 16, luts, lw);
+      EncodeVec<false, 16>(DefaultSimd::extract128(pdata, lane), 16, luts, lw);
     }
   }
   *writer = lw;
@@ -2261,15 +2606,11 @@ EncodeRowImpl(size_t bytes_per_line,
     EncodeVec<false>(bytes, S::kWidth, luts, lw);
   };
 
-  auto encode_partial_cb = [&](const Vec bytes,
+  auto encode_partial_cb = [&](const __m128i bytes,
                                const size_t bytes_in_vec) FORCE_INLINE_LAMBDA {
-#if FPNGE_AVX512
     *writer = lw;
     EncodePartialChunk(bytes, bytes_in_vec, table, writer);
     lw = *writer;
-#else
-    EncodeVec<true>(bytes, bytes_in_vec, luts, lw);
-#endif
   };
 
   auto adler_chunk_cb = [&](const Vec pdata, size_t bytes_in_vec, size_t,
@@ -2287,11 +2628,11 @@ EncodeRowImpl(size_t bytes_per_line,
     lw = *writer;
   };
 
-#if FPNGE_AVX512
-  auto encode_mixed_cb = [&](const Vec pdata, uint64_t nz,
+#if FPNGE_AVX2
+  auto encode_mixed_cb = [&](const Vec pdata, S::LaneMask nz,
                              size_t &run) FORCE_INLINE_LAMBDA {
     *writer = lw;
-    EncodeMixed64(pdata, nz, run, table, writer);
+    EncodeMixed(pdata, nz, run, table, writer);
     lw = *writer;
   };
   ProcessRow<predictor>(bytes_per_line, current_row_buf, top_buf, bpp,
@@ -2356,10 +2697,8 @@ CollectSymbolCounts(size_t bytes_per_line, const unsigned char *current_row_buf,
                     const struct FPNGEOptions *options) {
 
   using S = DefaultSimd;
-  auto encode_chunk_cb = [&](const Vec pdata,
-                             const size_t bytes_in_vec) FORCE_INLINE_LAMBDA {
-    alignas(S::kWidth) uint8_t predicted_data[S::kWidth];
-    S::store(predicted_data, pdata);
+  auto count_bytes = [&](const uint8_t *predicted_data,
+                         const size_t bytes_in_vec) FORCE_INLINE_LAMBDA {
     size_t k = 0;
     for (; k + 4 <= bytes_in_vec; k += 4) {
       striped_counts[0][predicted_data[k]] += 1;
@@ -2372,38 +2711,26 @@ CollectSymbolCounts(size_t bytes_per_line, const unsigned char *current_row_buf,
     }
   };
 
+  auto encode_partial_cb = [&](const __m128i pdata,
+                               const size_t bytes_in_vec) FORCE_INLINE_LAMBDA {
+    alignas(16) uint8_t predicted_data[16];
+    _mm_store_si128(reinterpret_cast<__m128i *>(predicted_data), pdata);
+    count_bytes(predicted_data, bytes_in_vec);
+  };
+
   auto adler_chunk_cb = [&](const Vec, size_t, size_t, bool) {};
 
   auto encode_rle_cb = [&](size_t run) {
     symbol_counts[0] += 1;
-    constexpr size_t kLZ77Sym[] = {
-        0,   0,   0,   257, 258, 259, 260, 261, 262, 263, 264, 265, 265, 266,
-        266, 267, 267, 268, 268, 269, 269, 269, 269, 270, 270, 270, 270, 271,
-        271, 271, 271, 272, 272, 272, 272, 273, 273, 273, 273, 273, 273, 273,
-        273, 274, 274, 274, 274, 274, 274, 274, 274, 275, 275, 275, 275, 275,
-        275, 275, 275, 276, 276, 276, 276, 276, 276, 276, 276, 277, 277, 277,
-        277, 277, 277, 277, 277, 277, 277, 277, 277, 277, 277, 277, 277, 278,
-        278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278,
-        278, 279, 279, 279, 279, 279, 279, 279, 279, 279, 279, 279, 279, 279,
-        279, 279, 279, 280, 280, 280, 280, 280, 280, 280, 280, 280, 280, 280,
-        280, 280, 280, 280, 280, 281, 281, 281, 281, 281, 281, 281, 281, 281,
-        281, 281, 281, 281, 281, 281, 281, 281, 281, 281, 281, 281, 281, 281,
-        281, 281, 281, 281, 281, 281, 281, 281, 281, 282, 282, 282, 282, 282,
-        282, 282, 282, 282, 282, 282, 282, 282, 282, 282, 282, 282, 282, 282,
-        282, 282, 282, 282, 282, 282, 282, 282, 282, 282, 282, 282, 282, 283,
-        283, 283, 283, 283, 283, 283, 283, 283, 283, 283, 283, 283, 283, 283,
-        283, 283, 283, 283, 283, 283, 283, 283, 283, 283, 283, 283, 283, 283,
-        283, 283, 283, 284, 284, 284, 284, 284, 284, 284, 284, 284, 284, 284,
-        284, 284, 284, 284, 284, 284, 284, 284, 284, 284, 284, 284, 284, 284,
-        284, 284, 284, 284, 284, 284, 285,
-    };
     ForAllRLESymbols(run, [&](size_t len, size_t count) {
       symbol_counts[kLZ77Sym[len]] += count;
     });
   };
 
   auto encode_full_cb = [&](const Vec pdata) FORCE_INLINE_LAMBDA {
-    encode_chunk_cb(pdata, S::kWidth);
+    alignas(S::kWidth) uint8_t predicted_data[S::kWidth];
+    S::store(predicted_data, pdata);
+    count_bytes(predicted_data, S::kWidth);
   };
 
   if (options->predictor == FPNGE_PREDICTOR_APPROX) {
@@ -2414,106 +2741,23 @@ CollectSymbolCounts(size_t bytes_per_line, const unsigned char *current_row_buf,
                               paeth_data, kDefaultApproxNBits);
     if (predictor == 4) {
       ProcessRow<0>(bytes_per_line, paeth_data, nullptr, bpp, encode_full_cb,
-                    encode_chunk_cb, adler_chunk_cb, encode_rle_cb);
+                    encode_partial_cb, adler_chunk_cb, encode_rle_cb);
     } else {
       ProcessRow(predictor, bytes_per_line, current_row_buf, top_buf, bpp,
-                 encode_full_cb, encode_chunk_cb, adler_chunk_cb,
+                 encode_full_cb, encode_partial_cb, adler_chunk_cb,
                  encode_rle_cb);
     }
   } else {
     assert(options->predictor >= 0 && options->predictor <= 4);
     ProcessRow(static_cast<uint8_t>(options->predictor), bytes_per_line,
-               current_row_buf, top_buf, bpp, encode_full_cb, encode_chunk_cb,
+               current_row_buf, top_buf, bpp, encode_full_cb, encode_partial_cb,
                adler_chunk_cb, encode_rle_cb);
   }
 }
 
-static bool IsValidAdditionalChunkName(const char name[4]) {
-  for (size_t i = 0; i < 4; i++) {
-    unsigned char c = static_cast<unsigned char>(name[i]);
-    bool lo = (c >= 'a' && c <= 'z'), hi = (c >= 'A' && c <= 'Z');
-    if ((i == 0 && !lo) || (i == 2 && !hi) || (!lo && !hi)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-static void AppendBE32(uint32_t value, BitWriter *__restrict writer) {
-  writer->Write(8, (value >> 24) & 0xFF);
-  writer->Write(8, (value >> 16) & 0xFF);
-  writer->Write(8, (value >> 8) & 0xFF);
-  writer->Write(8, value & 0xFF);
-}
-
-static void WriteHeader(size_t width, size_t height, size_t bytes_per_channel,
-                        size_t num_channels, char cicp_colorspace,
-                        const FPNGEAdditionalChunk *additional_chunks,
-                        int num_additional_chunks,
-                        BitWriter *__restrict writer) {
-  constexpr uint8_t kPNGHeader[8] = {137, 80, 78, 71, 13, 10, 26, 10};
-  for (size_t i = 0; i < 8; i++) {
-    writer->Write(8, kPNGHeader[i]);
-  }
-  // Length
-  writer->Write(32, 0x0d000000);
-  assert(writer->bits_in_buffer == 0);
-  unsigned char *crc_start = writer->out;
-  // IHDR
-  writer->Write(32, 0x52444849);
-  AppendBE32(static_cast<uint32_t>(width), writer);
-  AppendBE32(static_cast<uint32_t>(height), writer);
-  // Bit depth
-  writer->Write(8, bytes_per_channel * 8);
-  // Colour type
-  constexpr uint8_t numc_to_colour_type[] = {0, 0, 4, 2, 6};
-  writer->Write(8, numc_to_colour_type[num_channels]);
-  // Compression, filter and interlace methods.
-  writer->Write(24, 0);
-  assert(writer->bits_in_buffer == 0);
-  uint32_t crc = Crc32().update_final(crc_start, writer->out - crc_start);
-  AppendBE32(crc, writer);
-
-  if (cicp_colorspace == FPNGE_CICP_PQ) {
-    writer->Write(32, 0x04000000);
-    writer->Write(32, 0x50434963); // cICP
-    writer->Write(32, 0x01001009); // PQ, Rec2020
-    writer->Write(32, 0xfe23234d); // CRC
-  }
-  for (int i = 0; i < num_additional_chunks; i++) {
-    AppendBE32(static_cast<uint32_t>(additional_chunks[i].data_size), writer);
-    unsigned char *chunk_crc_start = writer->out;
-    uint32_t name = 0;
-    memcpy(&name, additional_chunks[i].name, 4);
-    writer->Write(32, name);
-    writer->WriteBytes(additional_chunks[i].data,
-                       static_cast<size_t>(additional_chunks[i].data_size));
-    uint32_t chunk_crc =
-        Crc32().update_final(chunk_crc_start, writer->out - chunk_crc_start);
-    AppendBE32(chunk_crc, writer);
-  }
-}
-
-static FORCE_INLINE bool ShouldSwap16(size_t bytes_per_channel,
-                                      char byte_order) {
-  if (bytes_per_channel != 2)
-    return false;
-  if (byte_order == FPNGE_ENDIAN_LITTLE)
-    return true;
-  if (byte_order == FPNGE_ENDIAN_NATIVE) {
-#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) &&                \
-    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-    return false;
-#else
-    return true;
-#endif
-  }
-  return false;
-}
-
-void CopyRow(unsigned char *dst, const unsigned char *src, size_t nb_channels,
-             size_t bytes_per_channel, FPNGEColorChannelOrder order,
-             bool swap_16, size_t width) {
+static void CopyRow(unsigned char *dst, const unsigned char *src,
+                    size_t nb_channels, size_t bytes_per_channel,
+                    FPNGEColorChannelOrder order, bool swap_16, size_t width) {
   using S = DefaultSimd;
   if (order == FPNGE_ORDER_RGB || nb_channels <= 2) {
     if (!swap_16) {
@@ -2677,181 +2921,15 @@ static void UpdateAdler32Span(uint32_t &s1, uint32_t &s2,
   }
 }
 
-static bool ShouldUseStoredBlock(size_t height, size_t sampled_rows,
-                                 size_t bytes_per_line,
-                                 const uint64_t *symbol_counts,
-                                 const uint8_t *nbits, uint8_t filter_sym) {
-  if (height == 0 || sampled_rows == 0) {
-    return false;
-  }
-  uint64_t est_bits = uint64_t(sampled_rows) * nbits[filter_sym];
-  for (size_t s = 0; s < 256; s++) {
-    est_bits += symbol_counts[s] * nbits[s];
-  }
-  for (size_t i = 0; i < 29; i++) {
-    est_bits += symbol_counts[257 + i] * (nbits[257 + i] + kLZ77NBits[i] + 1);
-  }
-  uint64_t total_raw_bytes = uint64_t(height) * (bytes_per_line + 1);
-  uint64_t stored_bits =
-      total_raw_bytes * 8 + ((total_raw_bytes + 65534) / 65535) * 40;
-  uint64_t huff_bits = (est_bits / sampled_rows) * height +
-                       ((est_bits % sampled_rows) * height) / sampled_rows;
-  if (sampled_rows < height) {
-    huff_bits += huff_bits / 64;
-  }
-  huff_bits += 1224; // Dynamic Huffman header (~153 bytes)
-  return huff_bits >= stored_bits;
-}
-
-static void StoreBE32(unsigned char *dst, uint32_t v) {
-  dst[0] = (v >> 24) & 0xFF;
-  dst[1] = (v >> 16) & 0xFF;
-  dst[2] = (v >> 8) & 0xFF;
-  dst[3] = v & 0xFF;
-}
-
-static constexpr size_t kMaxIdatChunkSize = size_t{16} << 20; // 16 MiB
-
-struct IdatWriter {
-  BitWriter &writer;
-  Crc32 crc;
-  unsigned char *len_pos = nullptr;
-  unsigned char *crc_pos = nullptr;
-  bool ok = true;
-
-  explicit IdatWriter(BitWriter &w) : writer(w) { Begin(); }
-
-  void Begin() {
-    len_pos = writer.out;
-    writer.out += 4;
-    crc_pos = writer.out;
-    writer.WriteBytes("IDAT", 4);
-    crc = Crc32();
-  }
-
-  void End() {
-    size_t len = static_cast<size_t>(writer.out - len_pos - 8);
-    if (len > size_t{0x7FFFFFFFu}) {
-      ok = false;
-    }
-    StoreBE32(len_pos, static_cast<uint32_t>(len));
-    unsigned char crc_be[4];
-    StoreBE32(crc_be, crc.update_final(crc_pos, writer.out - crc_pos));
-    writer.WriteBytes(reinterpret_cast<const char *>(crc_be), 4);
-  }
-
-  void Update() {
-    if (static_cast<size_t>(writer.out - len_pos - 8) >= kMaxIdatChunkSize) {
-      End();
-      Begin();
-    } else if (writer.out - crc_pos >= 8192) {
-      crc_pos += crc.update(crc_pos, writer.out - crc_pos);
-    }
-  }
-};
-
-static NOINLINE void
-EncodeStoredRows(const void *data, size_t width, size_t row_stride, size_t y0,
-                 size_t y1, size_t num_channels, size_t bytes_per_channel,
-                 size_t bytes_per_line, const struct FPNGEOptions *options,
-                 bool swap_16, bool is_last, uint32_t &s1, uint32_t &s2,
-                 IdatWriter &idat) {
-  uint64_t stream_rem = uint64_t(y1 - y0) * (1 + bytes_per_line);
-  size_t blk_rem = 0;
-  auto emit = [&](const unsigned char *p, size_t n) {
-    while (n > 0) {
-      if (blk_rem == 0) {
-        size_t chunk =
-            static_cast<size_t>(std::min<uint64_t>(65535, stream_rem));
-        uint16_t len = uint16_t(chunk);
-        uint16_t nlen = uint16_t(~len);
-        const unsigned char hdr[4] = {uint8_t(len), uint8_t(len >> 8),
-                                      uint8_t(nlen), uint8_t(nlen >> 8)};
-        idat.Update();
-        idat.writer.Write(3, (is_last && chunk == stream_rem) ? 0b001 : 0b000);
-        idat.writer.ZeroPadToByte();
-        idat.writer.WriteBytes(reinterpret_cast<const char *>(hdr), 4);
-        blk_rem = chunk;
-      }
-      size_t take = std::min(n, blk_rem);
-      idat.writer.WriteBytes(reinterpret_cast<const char *>(p), take);
-      p += take;
-      n -= take;
-      blk_rem -= take;
-      stream_rem -= take;
-    }
-  };
-  const bool need_copy =
-      swap_16 ||
-      (options->channel_order != FPNGE_ORDER_RGB && num_channels > 2);
-  std::vector<unsigned char> row_buf(need_copy ? bytes_per_line : 0);
-  for (size_t y = y0; y < y1; y++) {
-    const unsigned char *row =
-        static_cast<const unsigned char *>(data) + row_stride * y;
-    if (need_copy) {
-      CopyRow(row_buf.data(), row, num_channels, bytes_per_channel,
-              (FPNGEColorChannelOrder)options->channel_order, swap_16, width);
-      row = row_buf.data();
-    }
-    const uint8_t filter = 0;
-    UpdateAdler32(s1, s2, filter);
-    emit(&filter, 1);
-    UpdateAdler32Span(s1, s2, row, bytes_per_line);
-    emit(row, bytes_per_line);
-    idat.Update();
-  }
-}
-
-static FORCE_INLINE void WriteScalarChunk(const uint8_t *p, size_t len,
-                                          const uint8_t *nbits,
-                                          const uint16_t *bits, BitWriter &lw) {
-  size_t k = 0;
-  for (; k + 4 <= len; k += 4) {
-    uint32_t x0 = p[k], x1 = p[k + 1], x2 = p[k + 2], x3 = p[k + 3];
-    uint32_t n0 = nbits[x0], n1 = nbits[x1], n2 = nbits[x2], n3 = nbits[x3];
-    uint64_t b01 = uint64_t(bits[x0]) | (uint64_t(bits[x1]) << n0);
-    uint64_t b23 = uint64_t(bits[x2]) | (uint64_t(bits[x3]) << n2);
-    uint32_t n01 = n0 + n1;
-    lw.Write(n01 + n2 + n3, b01 | (b23 << n01));
-  }
-  for (; k < len; k++) {
-    lw.Write(nbits[p[k]], bits[p[k]]);
-  }
-}
-
-static NOINLINE void EncodeRLEFull256(size_t run, const FullHuffmanTable &table,
-                                      BitWriter *__restrict writer) {
-  BitWriter lw = *writer;
-  lw.Write(table.nbits[0], table.bits[0]);
-  ForAllRLESymbols(run, [&](size_t len, size_t count) {
-    uint32_t b = table.lz77_length_bits[len];
-    uint32_t nb = table.lz77_length_nbits[len] + 1;
-    while (count--) {
-      lw.Write(nb, b);
-    }
-  });
-  *writer = lw;
-}
-
-#if FPNGE_AVX512
-static NOINLINE void EncodePartialFull256(const Vec pdata, size_t len,
-                                          const FullHuffmanTable &table,
-                                          BitWriter *__restrict writer) {
-  alignas(64) uint8_t tmp[64];
-  Simd<64>::store(tmp, pdata);
-  BitWriter lw = *writer;
-  WriteScalarChunk(tmp, len, table.nbits, table.bits, lw);
-  *writer = lw;
-}
-
-static NOINLINE void EncodeMixedFull256(const Vec pdata, uint64_t nz,
-                                        size_t &run,
+#if FPNGE_AVX2
+static NOINLINE void EncodeMixedFull256(const Vec pdata,
+                                        DefaultSimd::LaneMask nz, size_t &run,
                                         const FullHuffmanTable &table,
                                         BitWriter *__restrict writer) {
-  alignas(64) uint8_t tmp[64];
-  Simd<64>::store(tmp, pdata);
+  alignas(DefaultSimd::kWidth) uint8_t tmp[DefaultSimd::kWidth];
+  DefaultSimd::store(tmp, pdata);
   BitWriter lw = *writer;
-  for (size_t lane = 0; lane < 4; ++lane) {
+  for (size_t lane = 0; lane < DefaultSimd::kWidth / 16; ++lane) {
     if (uint16_t(nz >> (lane * 16)) == 0) {
       run += 16;
     } else {
@@ -2901,16 +2979,10 @@ static NOINLINE void EncodeRowFull256Impl(
       S::bcast128(_mm_load_si128((const __m128i *)table.last16_blo_rev));
   const bool short_has_long = table.short_has_long;
 #endif
-  auto partial_cb = [&](const Vec pdata, size_t n) FORCE_INLINE_LAMBDA {
-#if FPNGE_AVX512
+  auto partial_cb = [&](const __m128i pdata, size_t n) FORCE_INLINE_LAMBDA {
     *writer = lw;
     EncodePartialFull256(pdata, n, table, writer);
     lw = *writer;
-#else
-    alignas(S::kWidth) uint8_t tmp[S::kWidth];
-    S::store(tmp, pdata);
-    WriteScalarChunk(tmp, n, table.nbits, table.bits, lw);
-#endif
   };
   auto full_cb = [&](const Vec pdata) FORCE_INLINE_LAMBDA {
 #if FPNGE_AVX512VBMI
@@ -2977,8 +3049,8 @@ static NOINLINE void EncodeRowFull256Impl(
     EncodeRLEFull256(run, table, writer);
     lw = *writer;
   };
-#if FPNGE_AVX512
-  auto mixed_cb = [&](const Vec pdata, uint64_t nz,
+#if FPNGE_AVX2
+  auto mixed_cb = [&](const Vec pdata, S::LaneMask nz,
                       size_t &run) FORCE_INLINE_LAMBDA {
     *writer = lw;
     EncodeMixedFull256(pdata, nz, run, table, writer);
@@ -3034,12 +3106,21 @@ static void EncodeOneRowFull256(size_t bytes_per_line,
 
 } // namespace
 
-static NOINLINE size_t FPNGEEncodeImpl(size_t bytes_per_channel,
-                                       size_t num_channels,
-                                       const void *data, size_t width,
-                                       size_t row_stride, size_t height,
-                                       void *output, size_t output_size,
-                                       const struct FPNGEOptions *options) {
+static constexpr IsaOps kIsaOps = {
+    kSimdWidth,   &CollectSymbolCounts, &EncodeOneRow,
+    &EncodeOneRowFull256, &CopyRow,     &UpdateAdler32Span,
+    &Crc32Init,   &Crc32Update,         &Crc32Final,
+};
+
+#endif // defined(FPNGE_SELF_INCLUDE) || !FPNGE_ENABLE_DYNAMIC_DISPATCH
+
+#ifndef FPNGE_SELF_INCLUDE
+namespace {
+
+static NOINLINE size_t FPNGEEncodeWithIsa(
+    const IsaOps &isa, size_t bytes_per_channel, size_t num_channels,
+    const void *data, size_t width, size_t row_stride, size_t height,
+    void *output, size_t output_size, const struct FPNGEOptions *options) {
   size_t required_output = FPNGEOutputAllocSize(
       bytes_per_channel, num_channels, width, height, options);
   if (required_output == 0 || output_size < required_output ||
@@ -3096,9 +3177,9 @@ static NOINLINE size_t FPNGEEncodeImpl(size_t bytes_per_channel,
 
   WriteHeader(width, height, bytes_per_channel, num_channels,
               options->cicp_colorspace, options->additional_chunks,
-              options->num_additional_chunks, &writer);
+              options->num_additional_chunks, isa, &writer);
 
-  IdatWriter idat(writer);
+  IdatWriter idat(writer, isa);
   // Deflate header
   writer.Write(8, 8);  // deflate with smallest window
   writer.Write(8, 29); // cfm+flg check value
@@ -3126,61 +3207,92 @@ static NOINLINE size_t FPNGEEncodeImpl(size_t bytes_per_channel,
   };
 
   if (options->predictor == FPNGE_PREDICTOR_STORED) {
+    const bool need_copy =
+        swap_16 ||
+        (options->channel_order != FPNGE_ORDER_RGB && num_channels > 2);
+    std::unique_ptr<void, FreeDeleter> row_alloc;
+    unsigned char *row_buf = nullptr;
+    if (need_copy) {
+      row_alloc.reset(std::malloc(bytes_per_line));
+      if (!row_alloc) {
+        return 0;
+      }
+      row_buf = static_cast<unsigned char *>(row_alloc.get());
+    }
     EncodeStoredRows(data, width, row_stride, 0, height, num_channels,
                      bytes_per_channel, bytes_per_line, options, swap_16,
-                     /*is_last=*/true, s1, s2, idat);
+                     /*is_last=*/true, row_buf, isa, s1, s2, idat);
     return finish_png();
   }
 
-  // Round row buffer size up to a multiple of kSimdWidth.
-  size_t line_slack = kSimdWidth - 1;
-  if (bytes_per_line > max_sz - line_slack) {
+  constexpr size_t kAlign = 64;
+  auto align_up = [](size_t n) { return (n + kAlign - 1) & ~(kAlign - 1); };
+
+  // Round row buffer size up to a multiple of simd_width.
+  const size_t simd_width = isa.simd_width;
+  if (bytes_per_line > max_sz - kAlign) {
     return 0;
   }
   size_t bytes_per_line_buf =
-      (bytes_per_line + line_slack) / kSimdWidth * kSimdWidth;
-  if (bytes_per_line_buf > (max_sz - (kSimdWidth - 1)) / 2) {
+      (bytes_per_line + simd_width - 1) / simd_width * simd_width;
+  if (bytes_per_line_buf > (max_sz - kAlign) / 2) {
     return 0;
   }
 
   const bool zero_copy =
       !swap_16 &&
       (options->channel_order == FPNGE_ORDER_RGB || num_channels <= 2) &&
-      bytes_per_line >= kSimdWidth + bpp;
-  alignas(kSimdWidth) static constexpr unsigned char kZeroRow[4096] = {};
-  std::vector<unsigned char> buf;
+      bytes_per_line >= simd_width + bpp;
+  alignas(64) static constexpr unsigned char kZeroRow[4096] = {};
+
+  const size_t scratch_sz = align_up(sizeof(EncodeScratch));
+  size_t row_buf_sz = 0;
+  if (zero_copy) {
+    if (bytes_per_line > sizeof(kZeroRow)) {
+      row_buf_sz = align_up(bytes_per_line);
+    }
+  } else {
+    row_buf_sz = align_up(bytes_per_line_buf * 2);
+  }
+  const size_t pdata_sz = (options->predictor == FPNGE_PREDICTOR_APPROX)
+                              ? align_up(bytes_per_line_buf)
+                              : 0;
+  if (row_buf_sz > max_sz - scratch_sz ||
+      pdata_sz > max_sz - scratch_sz - row_buf_sz ||
+      scratch_sz + row_buf_sz + pdata_sz > max_sz - kAlign) {
+    return 0;
+  }
+
+  // Single heap allocation for scratch, row buffer(s), and predictor buffer.
+  const size_t total_alloc = scratch_sz + row_buf_sz + pdata_sz + (kAlign - 1);
+  std::unique_ptr<void, FreeDeleter> alloc(std::malloc(total_alloc));
+  if (!alloc) {
+    return 0;
+  }
+  uintptr_t base =
+      (reinterpret_cast<uintptr_t>(alloc.get()) + (kAlign - 1)) &
+      ~uintptr_t{kAlign - 1};
+  auto *scratch = reinterpret_cast<EncodeScratch *>(base);
+  unsigned char *row_mem = reinterpret_cast<unsigned char *>(base + scratch_sz);
+  unsigned char *pdata_mem = row_mem + row_buf_sz;
+
   unsigned char *aligned_buf_ptr = nullptr;
   const unsigned char *zero_top = kZeroRow;
   if (zero_copy) {
-    if (bytes_per_line > sizeof(kZeroRow)) {
-      buf.resize(bytes_per_line);
-      zero_top = buf.data();
+    if (row_buf_sz > 0) {
+      memset(row_mem, 0, bytes_per_line);
+      zero_top = row_mem;
     }
   } else {
-    // Extra space for alignment purposes.
-    buf.resize(bytes_per_line_buf * 2 + kSimdWidth - 1);
-    aligned_buf_ptr = buf.data();
-    uintptr_t buf_misalign =
-        reinterpret_cast<uintptr_t>(aligned_buf_ptr) & (kSimdWidth - 1);
-    if (buf_misalign != 0) {
-      aligned_buf_ptr += kSimdWidth - buf_misalign;
-    }
+    memset(row_mem, 0, bytes_per_line_buf * 2);
+    aligned_buf_ptr = row_mem;
   }
-
-  alignas(kSimdWidth) unsigned char stack_pdata[4096];
-  std::vector<unsigned char> pdata_buf;
   unsigned char *aligned_pdata_ptr = nullptr;
-  if (options->predictor == FPNGE_PREDICTOR_APPROX) {
-    if (bytes_per_line_buf <= sizeof(stack_pdata)) {
-      aligned_pdata_ptr = stack_pdata;
-    } else {
-      pdata_buf.resize(bytes_per_line_buf + kSimdWidth - 1);
-      aligned_pdata_ptr = pdata_buf.data();
-      uintptr_t pdata_misalign =
-          reinterpret_cast<uintptr_t>(aligned_pdata_ptr) & (kSimdWidth - 1);
-      if (pdata_misalign != 0) {
-        aligned_pdata_ptr += kSimdWidth - pdata_misalign;
-      }
+  if (pdata_sz > 0) {
+    aligned_pdata_ptr = pdata_mem;
+    if (bytes_per_line_buf > bytes_per_line) {
+      memset(aligned_pdata_ptr + bytes_per_line, 0,
+             bytes_per_line_buf - bytes_per_line);
     }
   }
 
@@ -3195,8 +3307,9 @@ static NOINLINE size_t FPNGEEncodeImpl(size_t bytes_per_channel,
       unsigned char *cur_copy =
           aligned_buf_ptr + (y % 2 ? bytes_per_line_buf : 0);
       top = aligned_buf_ptr + ((y + 1) % 2 ? bytes_per_line_buf : 0);
-      CopyRow(cur_copy, in, num_channels, bytes_per_channel,
-              (FPNGEColorChannelOrder)options->channel_order, swap_16, width);
+      isa.copy_row(cur_copy, in, num_channels, bytes_per_channel,
+                   (FPNGEColorChannelOrder)options->channel_order, swap_16,
+                   width);
       cur = cur_copy;
     }
   };
@@ -3235,8 +3348,8 @@ static NOINLINE size_t FPNGEEncodeImpl(size_t bytes_per_channel,
     const size_t bh = by1 - by0;
     const bool is_last = (blk + 1 == num_blocks);
 
-    uint64_t symbol_counts[286] = {};
-    uint64_t striped_counts[4][256] = {};
+    memset(scratch->symbol_counts, 0, sizeof(scratch->symbol_counts));
+    memset(scratch->striped_counts, 0, sizeof(scratch->striped_counts));
 
     size_t sy0 = static_cast<size_t>(
         (static_cast<uint64_t>(bh) * (127 - options->huffman_sample)) / 256);
@@ -3250,21 +3363,22 @@ static NOINLINE size_t FPNGEEncodeImpl(size_t bytes_per_channel,
          y += step, sampled_rows++) {
       const unsigned char *current_row_buf, *top_buf;
       get_row_cached(y, sample_last, current_row_buf, top_buf);
-      CollectSymbolCounts(bytes_per_line, current_row_buf, top_buf, bpp,
-                          aligned_pdata_ptr, symbol_counts, striped_counts,
-                          options);
+      isa.collect_counts(bytes_per_line, current_row_buf, top_buf, bpp,
+                         aligned_pdata_ptr, scratch->symbol_counts,
+                         scratch->striped_counts, options);
     }
     for (size_t s = 0; s < 256; s++) {
-      symbol_counts[s] += striped_counts[0][s] + striped_counts[1][s] +
-                          striped_counts[2][s] + striped_counts[3][s];
+      scratch->symbol_counts[s] +=
+          scratch->striped_counts[0][s] + scratch->striped_counts[1][s] +
+          scratch->striped_counts[2][s] + scratch->striped_counts[3][s];
     }
 
     auto emit_block = [&](const auto &tbl, auto &&encode_row) {
-      if (ShouldUseStoredBlock(bh, sampled_rows, bytes_per_line, symbol_counts,
-                               tbl.nbits, filter_sym)) {
+      if (ShouldUseStoredBlock(bh, sampled_rows, bytes_per_line,
+                               scratch->symbol_counts, tbl.nbits, filter_sym)) {
         EncodeStoredRows(data, width, row_stride, by0, by1, num_channels,
                          bytes_per_channel, bytes_per_line, options, swap_16,
-                         is_last, s1, s2, idat);
+                         is_last, aligned_buf_ptr, isa, s1, s2, idat);
         return;
       }
       writer.Write(3, is_last ? 0b101 : 0b100);
@@ -3282,18 +3396,24 @@ static NOINLINE size_t FPNGEEncodeImpl(size_t bytes_per_channel,
     };
 
     if (options->full_huffman) {
-      FullHuffmanTable table(symbol_counts);
+      FullHuffmanTable &table = scratch->tbl.full_huff;
+      table.Init(scratch->symbol_counts, scratch->huff_data,
+                 scratch->code_len.pm);
       emit_block(table, [&](const unsigned char *cur, const unsigned char *top) {
-        EncodeOneRowFull256(bytes_per_line, cur, top, bpp, aligned_pdata_ptr,
-                            table, s1, s2, &writer, options);
+        isa.encode_row_full256(bytes_per_line, cur, top, bpp, aligned_pdata_ptr,
+                               table, s1, s2, &writer, options);
       });
     } else {
-      HuffmanTable huffman_table(symbol_counts);
+      HuffmanTable &huffman_table = scratch->tbl.huff;
+      if (!huffman_table.Init(scratch->symbol_counts, scratch->huff_data,
+                              scratch->code_len.dp)) {
+        return 0;
+      }
       emit_block(huffman_table,
                  [&](const unsigned char *cur, const unsigned char *top) {
-                   EncodeOneRow(bytes_per_line, cur, top, bpp,
-                                aligned_pdata_ptr, huffman_table, s1, s2,
-                                &writer, options);
+                   isa.encode_row(bytes_per_line, cur, top, bpp,
+                                  aligned_pdata_ptr, huffman_table, s1, s2,
+                                  &writer, options);
                  });
     }
   }
@@ -3302,28 +3422,20 @@ static NOINLINE size_t FPNGEEncodeImpl(size_t bytes_per_channel,
   return finish_png();
 }
 
-#endif // defined(FPNGE_SELF_INCLUDE) || !FPNGE_ENABLE_DYNAMIC_DISPATCH
+} // namespace
 
-#ifndef FPNGE_SELF_INCLUDE
 extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
                               const void *data, size_t width, size_t row_stride,
                               size_t height, void *output, size_t output_size,
                               const struct FPNGEOptions *options) {
 #if FPNGE_ENABLE_DYNAMIC_DISPATCH
-  static const EncodeImplFn impl = SelectEncodeImpl();
+  static const IsaOps *const ops = SelectIsaOps();
+  return FPNGEEncodeWithIsa(*ops, bytes_per_channel, num_channels, data, width,
+                            row_stride, height, output, output_size, options);
 #else
-  const auto impl = FPNGEEncodeImpl;
-#endif
-#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
-  try {
-    return impl(bytes_per_channel, num_channels, data, width, row_stride,
-                height, output, output_size, options);
-  } catch (const std::bad_alloc &) {
-    return 0;
-  }
-#else
-  return impl(bytes_per_channel, num_channels, data, width, row_stride, height,
-              output, output_size, options);
+  return FPNGEEncodeWithIsa(kIsaOps, bytes_per_channel, num_channels, data,
+                            width, row_stride, height, output, output_size,
+                            options);
 #endif
 }
 #endif
