@@ -141,7 +141,7 @@
 namespace {
 
 struct FreeDeleter {
-  void operator()(void *p) const { std::free(p); }
+  void operator()(void *p) const { free(p); }
 };
 
 alignas(16) constexpr uint8_t kBitReverseNibbleLookup[16] = {
@@ -422,7 +422,7 @@ struct HuffmanTable {
       return true;
     }
     std::unique_ptr<void, FreeDeleter> heap_dp(
-        std::malloc(total_elems * sizeof(uint64_t)));
+        malloc(total_elems * sizeof(uint64_t)));
     if (!heap_dp) {
       return false;
     }
@@ -3213,7 +3213,7 @@ static NOINLINE size_t FPNGEEncodeWithIsa(
     std::unique_ptr<void, FreeDeleter> row_alloc;
     unsigned char *row_buf = nullptr;
     if (need_copy) {
-      row_alloc.reset(std::malloc(bytes_per_line));
+      row_alloc.reset(malloc(bytes_per_line));
       if (!row_alloc) {
         return 0;
       }
@@ -3265,7 +3265,7 @@ static NOINLINE size_t FPNGEEncodeWithIsa(
 
   // Single heap allocation for scratch, row buffer(s), and predictor buffer.
   const size_t total_alloc = scratch_sz + row_buf_sz + pdata_sz + (kAlign - 1);
-  std::unique_ptr<void, FreeDeleter> alloc(std::malloc(total_alloc));
+  std::unique_ptr<void, FreeDeleter> alloc(malloc(total_alloc));
   if (!alloc) {
     return 0;
   }
