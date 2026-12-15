@@ -51,6 +51,12 @@
 #define NOINLINE __attribute__((noinline))
 #endif
 
+#if defined(_MSC_VER) && defined(_M_IX86)
+#define FPNGE_VEC_PARAM(T) const T &
+#else
+#define FPNGE_VEC_PARAM(T) const T
+#endif
+
 #if defined(__x86_64__) || defined(__amd64__) || defined(_M_X64) ||            \
     defined(_M_AMD64) || (defined(_WIN64) && !defined(_M_ARM64))
 #define PLATFORM_AMD64 1
@@ -806,6 +812,19 @@ static FORCE_INLINE void WriteScalarChunk(const uint8_t *p, size_t len,
   for (; k < len; k++) {
     lw.Write(nbits[p[k]], bits[p[k]]);
   }
+}
+
+static FORCE_INLINE void EncodeRLEFull256Local(size_t run,
+                                               const FullHuffmanTable &table,
+                                               BitWriter &lw) {
+  lw.Write(table.nbits[0], table.bits[0]);
+  ForAllRLESymbols(run, [&](size_t len, size_t count) {
+    uint32_t b = table.lz77_length_bits[len];
+    uint32_t nb = table.lz77_length_nbits[len] + 1;
+    while (count--) {
+      lw.Write(nb, b);
+    }
+  });
 }
 
 static bool IsValidAdditionalChunkName(const char name[4]) {
@@ -1772,18 +1791,20 @@ ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
       }
       cb_full(pdata);
     } else {
-      cb_mixed(pdata, nz, run);
+      run = cb_mixed(pdata, nz, run);
     }
     cb_adl(pdata, S::kWidth, off, false);
   };
   if (S::kWidth <= bytes_per_line) {
-    handle_full(PredictVec<predictor, true>(current_row_buf, top_buf, bpp, 0),
-                0);
-    i = S::kWidth;
-  }
-  for (; i + S::kWidth <= bytes_per_line; i += S::kWidth) {
-    handle_full(PredictVec<predictor, false>(current_row_buf, top_buf, bpp, i),
-                i);
+    Vec pdata = PredictVec<predictor, true>(current_row_buf, top_buf, bpp, 0);
+    for (;;) {
+      handle_full(pdata, i);
+      i += S::kWidth;
+      if (i + S::kWidth > bytes_per_line) {
+        break;
+      }
+      pdata = PredictVec<predictor, false>(current_row_buf, top_buf, bpp, i);
+    }
   }
   size_t bytes_remaining = bytes_per_line - i;
   if (bytes_remaining) {
@@ -1801,7 +1822,7 @@ ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
           cb_rle(run);
           run = 0;
         }
-        cb_partial(S::zext128(S::extract128(pdata, off / 16)), len);
+        cb_partial(S::extract128(pdata, off / 16), len);
       }
     }
     cb_adl(pdata, bytes_remaining, i, false);
@@ -1821,9 +1842,10 @@ ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
   ProcessRow<predictor>(
       bytes_per_line, current_row_buf, top_buf, bpp, cb_full, cb_partial,
       cb_adl, cb_rle,
-      [&](const Vec pdata, S::LaneMask nz, size_t &run) FORCE_INLINE_LAMBDA {
-#if FPNGE_AVX512
-        for (size_t lane = 0; lane < 4; ++lane) {
+      [&](const Vec pdata, S::LaneMask nz,
+          size_t run) FORCE_INLINE_LAMBDA -> size_t {
+#if FPNGE_AVX2
+        for (size_t lane = 0; lane < S::kWidth / 16; ++lane) {
           if (uint16_t(nz >> (lane * 16)) == 0) {
             run += 16;
           } else {
@@ -1831,26 +1853,14 @@ ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
               cb_rle(run);
               run = 0;
             }
-            cb_partial(S::zext128(S::extract128(pdata, lane)), 16);
+            cb_partial(S::extract128(pdata, lane), 16);
           }
-        }
-#elif FPNGE_AVX2
-        if ((nz & 0xFFFFu) == 0) {
-          cb_rle(run + 16);
-          run = 0;
-          cb_partial(S::zext128(_mm256_extracti128_si256(pdata, 1)), 16);
-        } else {
-          if (run != 0) {
-            cb_rle(run);
-          }
-          cb_partial(pdata, 16);
-          run = 16;
         }
 #else
         (void)pdata;
         (void)nz;
-        (void)run;
 #endif
+        return run;
       });
 }
 
@@ -2310,24 +2320,15 @@ template <> struct EncodeLuts<64> {
   template <bool is_partial>
   FORCE_INLINE bool Lookup(V bytes, size_t bytes_in_vec, V &nbits, V &bits_lo,
                            V &bits_hi) const {
+    static_assert(!is_partial, "EncodeLuts<64> only handles full vectors");
+    (void)bytes_in_vec;
     auto shifted = S::add_epi8(bytes, S::set1_epi8(16));
     __mmask64 is_short = _mm512_cmplt_epu8_mask(shifted, S::set1_epi8(32));
-    __mmask64 active = S::kAllMask;
-    if (is_partial) {
-      assert(bytes_in_vec >= 1 && bytes_in_vec <= 64);
-      active = S::active_mask(bytes_in_vec);
-      is_short &= active;
-    }
     bits_lo = _mm512_maskz_permutexvar_epi8(is_short, shifted, short_bits);
-    __mmask64 is_mid_mask = active & ~is_short;
+    __mmask64 is_mid_mask = ~is_short;
     if (is_mid_mask != 0) {
-      if (is_partial) {
-        nbits = _mm512_maskz_permutexvar_epi8(is_short, shifted, short_nbits);
-        nbits = S::mask_mov_epi8(nbits, is_mid_mask, mid_nbits);
-      } else {
-        nbits =
-            _mm512_mask_permutexvar_epi8(mid_nbits, is_short, shifted, short_nbits);
-      }
+      nbits =
+          _mm512_mask_permutexvar_epi8(mid_nbits, is_short, shifted, short_nbits);
       auto idx_mid_lo =
           S::bit_and(S::srli_epi16<4>(bytes), S::set1_epi8(0x0F));
       auto idx_mid_hi = S::bit_and(bytes, S::set1_epi8(0x0F));
@@ -2337,9 +2338,7 @@ template <> struct EncodeLuts<64> {
       bits_hi = S::maskz_shuffle_epi8(is_mid_mask, mid_nibble_hi, idx_mid_hi);
       return true;
     }
-    nbits = is_partial
-                ? _mm512_maskz_permutexvar_epi8(is_short, shifted, short_nbits)
-                : _mm512_permutexvar_epi8(shifted, short_nbits);
+    nbits = _mm512_permutexvar_epi8(shifted, short_nbits);
     return false;
   }
 };
@@ -2358,19 +2357,6 @@ EncodeVec(typename Simd<W>::Vec bytes, size_t bytes_in_vec,
   }
 }
 
-#if FPNGE_AVX512
-static NOINLINE void EncodePartialChunk(const Vec bytes,
-                                          const size_t bytes_in_vec,
-                                          const HuffmanTable &table,
-                                          BitWriter *__restrict writer) {
-  BitWriter lw = *writer;
-  assert(bytes_in_vec >= 1 && bytes_in_vec <= 16);
-  EncodeLuts<16> luts(table);
-  EncodeVec<true, 16>(_mm512_castsi512_si128(bytes), bytes_in_vec, luts, lw);
-  *writer = lw;
-}
-#endif
-
 static NOINLINE void EncodeRLE(size_t run, const HuffmanTable &table,
                                BitWriter *__restrict writer) {
   BitWriter lw = *writer;
@@ -2378,13 +2364,25 @@ static NOINLINE void EncodeRLE(size_t run, const HuffmanTable &table,
   *writer = lw;
 }
 
+static NOINLINE void EncodePartialChunk(FPNGE_VEC_PARAM(__m128i) bytes,
+                                        const size_t bytes_in_vec,
+                                        const HuffmanTable &table,
+                                        BitWriter *__restrict writer) {
+  BitWriter lw = *writer;
+  assert(bytes_in_vec >= 1 && bytes_in_vec <= 16);
+  EncodeLuts<16> luts(table);
+  EncodeVec<true, 16>(bytes, bytes_in_vec, luts, lw);
+  *writer = lw;
+}
+
 #if FPNGE_AVX512
-static NOINLINE void EncodeMixed64(const Vec pdata, uint64_t nz, size_t &run,
+static NOINLINE size_t EncodeMixed(FPNGE_VEC_PARAM(Vec) pdata,
+                                   DefaultSimd::LaneMask nz, size_t run,
                                    const HuffmanTable &table,
                                    BitWriter *__restrict writer) {
   BitWriter lw = *writer;
   EncodeLuts<16> luts(table);
-  for (size_t lane = 0; lane < 4; ++lane) {
+  for (size_t lane = 0; lane < DefaultSimd::kWidth / 16; ++lane) {
     if (uint16_t(nz >> (lane * 16)) == 0) {
       run += 16;
     } else {
@@ -2392,10 +2390,11 @@ static NOINLINE void EncodeMixed64(const Vec pdata, uint64_t nz, size_t &run,
         EncodeRLELocal(run, table, lw);
         run = 0;
       }
-      EncodeVec<false, 16>(Simd<64>::extract128(pdata, lane), 16, luts, lw);
+      EncodeVec<false, 16>(DefaultSimd::extract128(pdata, lane), 16, luts, lw);
     }
   }
   *writer = lw;
+  return run;
 }
 #endif
 
@@ -2487,15 +2486,11 @@ EncodeRowImpl(size_t bytes_per_line,
     EncodeVec<false>(bytes, S::kWidth, luts, lw);
   };
 
-  auto encode_partial_cb = [&](const Vec bytes,
+  auto encode_partial_cb = [&](const __m128i bytes,
                                const size_t bytes_in_vec) FORCE_INLINE_LAMBDA {
-#if FPNGE_AVX512
     *writer = lw;
     EncodePartialChunk(bytes, bytes_in_vec, table, writer);
     lw = *writer;
-#else
-    EncodeVec<true>(bytes, bytes_in_vec, luts, lw);
-#endif
   };
 
   auto adler_chunk_cb = [&](const Vec pdata, size_t bytes_in_vec, size_t,
@@ -2514,11 +2509,30 @@ EncodeRowImpl(size_t bytes_per_line,
   };
 
 #if FPNGE_AVX512
-  auto encode_mixed_cb = [&](const Vec pdata, uint64_t nz,
-                             size_t &run) FORCE_INLINE_LAMBDA {
+  auto encode_mixed_cb = [&](const Vec pdata, S::LaneMask nz,
+                             size_t run) FORCE_INLINE_LAMBDA -> size_t {
     *writer = lw;
-    EncodeMixed64(pdata, nz, run, table, writer);
+    run = EncodeMixed(pdata, nz, run, table, writer);
     lw = *writer;
+    return run;
+  };
+  ProcessRow<predictor>(bytes_per_line, current_row_buf, top_buf, bpp,
+                        encode_full_cb, encode_partial_cb, adler_chunk_cb,
+                        encode_rle_cb, encode_mixed_cb);
+#elif FPNGE_AVX2
+  auto encode_mixed_cb = [&](const Vec pdata, S::LaneMask nz,
+                             size_t run) FORCE_INLINE_LAMBDA -> size_t {
+    Vec chunk = pdata;
+    size_t next_run = 16;
+    if ((nz & 0xFFFFu) == 0) {
+      encode_rle_cb(run + 16);
+      chunk = S::zext128(_mm256_extracti128_si256(pdata, 1));
+      next_run = 0;
+    } else if (run != 0) {
+      encode_rle_cb(run);
+    }
+    EncodeVec<true>(chunk, 16, luts, lw);
+    return next_run;
   };
   ProcessRow<predictor>(bytes_per_line, current_row_buf, top_buf, bpp,
                         encode_full_cb, encode_partial_cb, adler_chunk_cb,
@@ -2582,10 +2596,8 @@ CollectSymbolCounts(size_t bytes_per_line, const unsigned char *current_row_buf,
                     const struct FPNGEOptions *options) {
 
   using S = DefaultSimd;
-  auto encode_chunk_cb = [&](const Vec pdata,
-                             const size_t bytes_in_vec) FORCE_INLINE_LAMBDA {
-    alignas(S::kWidth) uint8_t predicted_data[S::kWidth];
-    S::store(predicted_data, pdata);
+  auto count_bytes = [&](const uint8_t *predicted_data,
+                         const size_t bytes_in_vec) FORCE_INLINE_LAMBDA {
     size_t k = 0;
     for (; k + 4 <= bytes_in_vec; k += 4) {
       striped_counts[0][predicted_data[k]] += 1;
@@ -2596,6 +2608,13 @@ CollectSymbolCounts(size_t bytes_per_line, const unsigned char *current_row_buf,
     for (; k < bytes_in_vec; k++) {
       striped_counts[0][predicted_data[k]] += 1;
     }
+  };
+
+  auto encode_partial_cb = [&](const __m128i pdata,
+                               const size_t bytes_in_vec) FORCE_INLINE_LAMBDA {
+    alignas(16) uint8_t predicted_data[16];
+    _mm_store_si128(reinterpret_cast<__m128i *>(predicted_data), pdata);
+    count_bytes(predicted_data, bytes_in_vec);
   };
 
   auto adler_chunk_cb = [&](const Vec, size_t, size_t, bool) {};
@@ -2629,7 +2648,9 @@ CollectSymbolCounts(size_t bytes_per_line, const unsigned char *current_row_buf,
   };
 
   auto encode_full_cb = [&](const Vec pdata) FORCE_INLINE_LAMBDA {
-    encode_chunk_cb(pdata, S::kWidth);
+    alignas(S::kWidth) uint8_t predicted_data[S::kWidth];
+    S::store(predicted_data, pdata);
+    count_bytes(predicted_data, S::kWidth);
   };
 
   if (options->predictor == FPNGE_PREDICTOR_APPROX) {
@@ -2640,16 +2661,16 @@ CollectSymbolCounts(size_t bytes_per_line, const unsigned char *current_row_buf,
                               paeth_data, kDefaultApproxNBits);
     if (predictor == 4) {
       ProcessRow<0>(bytes_per_line, paeth_data, nullptr, bpp, encode_full_cb,
-                    encode_chunk_cb, adler_chunk_cb, encode_rle_cb);
+                    encode_partial_cb, adler_chunk_cb, encode_rle_cb);
     } else {
       ProcessRow(predictor, bytes_per_line, current_row_buf, top_buf, bpp,
-                 encode_full_cb, encode_chunk_cb, adler_chunk_cb,
+                 encode_full_cb, encode_partial_cb, adler_chunk_cb,
                  encode_rle_cb);
     }
   } else {
     assert(options->predictor >= 0 && options->predictor <= 4);
     ProcessRow(static_cast<uint8_t>(options->predictor), bytes_per_line,
-               current_row_buf, top_buf, bpp, encode_full_cb, encode_chunk_cb,
+               current_row_buf, top_buf, bpp, encode_full_cb, encode_partial_cb,
                adler_chunk_cb, encode_rle_cb);
   }
 }
@@ -2823,49 +2844,42 @@ static void UpdateAdler32Span(uint32_t &s1, uint32_t &s2,
 static NOINLINE void EncodeRLEFull256(size_t run, const FullHuffmanTable &table,
                                       BitWriter *__restrict writer) {
   BitWriter lw = *writer;
-  lw.Write(table.nbits[0], table.bits[0]);
-  ForAllRLESymbols(run, [&](size_t len, size_t count) {
-    uint32_t b = table.lz77_length_bits[len];
-    uint32_t nb = table.lz77_length_nbits[len] + 1;
-    while (count--) {
-      lw.Write(nb, b);
-    }
-  });
+  EncodeRLEFull256Local(run, table, lw);
   *writer = lw;
 }
 
-#if FPNGE_AVX512
-static NOINLINE void EncodePartialFull256(const Vec pdata, size_t len,
+static NOINLINE void EncodePartialFull256(FPNGE_VEC_PARAM(__m128i) pdata,
+                                          size_t len,
                                           const FullHuffmanTable &table,
                                           BitWriter *__restrict writer) {
-  alignas(64) uint8_t tmp[64];
-  Simd<64>::store(tmp, pdata);
+  alignas(16) uint8_t tmp[16];
+  _mm_store_si128(reinterpret_cast<__m128i *>(tmp), pdata);
   BitWriter lw = *writer;
   WriteScalarChunk(tmp, len, table.nbits, table.bits, lw);
   *writer = lw;
 }
 
-static NOINLINE void EncodeMixedFull256(const Vec pdata, uint64_t nz,
-                                        size_t &run,
-                                        const FullHuffmanTable &table,
-                                        BitWriter *__restrict writer) {
-  alignas(64) uint8_t tmp[64];
-  Simd<64>::store(tmp, pdata);
+#if FPNGE_AVX512
+static NOINLINE size_t EncodeMixedFull256(FPNGE_VEC_PARAM(Vec) pdata,
+                                          DefaultSimd::LaneMask nz, size_t run,
+                                          const FullHuffmanTable &table,
+                                          BitWriter *__restrict writer) {
+  alignas(DefaultSimd::kWidth) uint8_t tmp[DefaultSimd::kWidth];
+  DefaultSimd::store(tmp, pdata);
   BitWriter lw = *writer;
-  for (size_t lane = 0; lane < 4; ++lane) {
+  for (size_t lane = 0; lane < DefaultSimd::kWidth / 16; ++lane) {
     if (uint16_t(nz >> (lane * 16)) == 0) {
       run += 16;
     } else {
       if (run != 0) {
-        *writer = lw;
-        EncodeRLEFull256(run, table, writer);
-        lw = *writer;
+        EncodeRLEFull256Local(run, table, lw);
         run = 0;
       }
       WriteScalarChunk(tmp + lane * 16, 16, table.nbits, table.bits, lw);
     }
   }
   *writer = lw;
+  return run;
 }
 #endif
 
@@ -2902,16 +2916,10 @@ static NOINLINE void EncodeRowFull256Impl(
       S::bcast128(_mm_load_si128((const __m128i *)table.last16_blo_rev));
   const bool short_has_long = table.short_has_long;
 #endif
-  auto partial_cb = [&](const Vec pdata, size_t n) FORCE_INLINE_LAMBDA {
-#if FPNGE_AVX512
+  auto partial_cb = [&](const __m128i pdata, size_t n) FORCE_INLINE_LAMBDA {
     *writer = lw;
     EncodePartialFull256(pdata, n, table, writer);
     lw = *writer;
-#else
-    alignas(S::kWidth) uint8_t tmp[S::kWidth];
-    S::store(tmp, pdata);
-    WriteScalarChunk(tmp, n, table.nbits, table.bits, lw);
-#endif
   };
   auto full_cb = [&](const Vec pdata) FORCE_INLINE_LAMBDA {
 #if FPNGE_AVX512VBMI
@@ -2979,11 +2987,34 @@ static NOINLINE void EncodeRowFull256Impl(
     lw = *writer;
   };
 #if FPNGE_AVX512
-  auto mixed_cb = [&](const Vec pdata, uint64_t nz,
-                      size_t &run) FORCE_INLINE_LAMBDA {
+  auto mixed_cb = [&](const Vec pdata, S::LaneMask nz,
+                      size_t run) FORCE_INLINE_LAMBDA -> size_t {
     *writer = lw;
-    EncodeMixedFull256(pdata, nz, run, table, writer);
+    run = EncodeMixedFull256(pdata, nz, run, table, writer);
     lw = *writer;
+    return run;
+  };
+  ProcessRow<predictor>(bytes_per_line, cur, top, bpp, full_cb, partial_cb,
+                        adler_cb, rle_cb, mixed_cb);
+#elif FPNGE_AVX2
+  auto mixed_cb = [&](const Vec pdata, S::LaneMask nz,
+                      size_t run) FORCE_INLINE_LAMBDA -> size_t {
+    __m128i lane;
+    size_t next_run = 16;
+    if ((nz & 0xFFFFu) == 0) {
+      rle_cb(run + 16);
+      lane = _mm256_extracti128_si256(pdata, 1);
+      next_run = 0;
+    } else {
+      if (run != 0) {
+        rle_cb(run);
+      }
+      lane = _mm256_castsi256_si128(pdata);
+    }
+    alignas(16) uint8_t tmp[16];
+    _mm_store_si128(reinterpret_cast<__m128i *>(tmp), lane);
+    WriteScalarChunk(tmp, 16, table.nbits, table.bits, lw);
+    return next_run;
   };
   ProcessRow<predictor>(bytes_per_line, cur, top, bpp, full_cb, partial_cb,
                         adler_cb, rle_cb, mixed_cb);
